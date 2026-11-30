@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { MAX_DELAY_S, MIN_DELAY_S } from './audio/config';
 import { storage } from './services/storage';
-import { QUICK_PLAYER, uid, type CalibrationProfile, type Player, type Session, type SessionSettings } from './types';
+import { QUICK_PLAYER, uid, type CalibrationProfile, type GunProfile, type Player, type Session, type SessionSettings } from './types';
 import { Splash } from './components/Splash';
 import { ProfileCreation } from './components/ProfileCreation';
 import { GunSoundCalibration } from './components/GunSoundCalibration';
@@ -15,12 +15,25 @@ type Screen = 'splash' | 'profiles' | 'calibration' | 'control' | 'live' | 'resu
 export default function App() {
   const [screen, setScreen] = useState<Screen>('splash');
   const [players, setPlayers] = useState<Player[]>([]);
-  const [calibration, setCalibration] = useState<CalibrationProfile | null>(() => storage.loadCalibration());
-  const [settings, setSettings] = useState<SessionSettings>(() => ({ sensitivity: 'medium', matching: storage.loadCalibration() ? 'normal' : 'off' }));
+  const [{ guns, activeId }, setGunState] = useState(() => storage.loadGuns());
+  /** Which gun the calibration screen edits: the active one, or a new one. */
+  const [calibTarget, setCalibTarget] = useState<'active' | 'new'>('active');
+  const [settings, setSettings] = useState<SessionSettings>(() => ({
+    sensitivity: 'medium',
+    matching: storage.loadGuns().guns.length ? 'normal' : 'off'
+  }));
   const [session, setSession] = useState<Session | null>(null);
   const [live, setLive] = useState<{ playerId: string; handsFree: boolean; auto: boolean } | null>(null);
   const [history, setHistory] = useState<Session[]>([]);
   const [notice, setNotice] = useState('');
+
+  const activeGun = guns.find((g) => g.id === activeId) ?? null;
+  const calibration = activeGun?.profile ?? null;
+
+  const saveGuns = (next: GunProfile[], nextActive: string | null) => {
+    setGunState({ guns: next, activeId: nextActive });
+    storage.saveGuns(next, nextActive);
+  };
 
   useEffect(() => {
     storage
@@ -34,10 +47,37 @@ export default function App() {
     setScreen('history');
   };
 
+  const openCalibration = (target: 'active' | 'new') => {
+    setCalibTarget(activeGun ? target : 'new');
+    setScreen('calibration');
+  };
+
   const saveProfiles = (ps: Player[]) => {
     setPlayers(ps);
     void storage.savePlayers(ps).catch(() => undefined);
-    setScreen('calibration');
+    if (guns.length) setScreen('control');
+    else openCalibration('new');
+  };
+
+  const calibrationDone = (profile: CalibrationProfile | null, name: string) => {
+    if (profile) {
+      if (calibTarget === 'active' && activeGun) {
+        saveGuns(
+          guns.map((g) => (g.id === activeGun.id ? { ...g, name, profile } : g)),
+          activeGun.id
+        );
+      } else {
+        const gun = { id: uid('gun'), name, profile };
+        saveGuns([...guns, gun], gun.id);
+      }
+      setSettings((s) => ({ ...s, matching: s.matching === 'off' ? 'normal' : s.matching }));
+    }
+    setScreen('control');
+  };
+
+  /** A correction taught during a session ("that was my shot" / "that was cocking"). */
+  const modelUpdated = (profile: CalibrationProfile) => {
+    if (activeGun) saveGuns(guns.map((g) => (g.id === activeGun.id ? { ...g, profile } : g)), activeGun.id);
   };
 
   const startSession = (mode: 'profiled' | 'quick', player: Player | null, viaVoice: boolean, auto: boolean) => {
@@ -57,13 +97,15 @@ export default function App() {
     setScreen('live');
   };
 
-  const endSession = async (s: Session) => {
+  const saveSession = async (s: Session): Promise<boolean> => {
     const done = { ...s, endedAt: Date.now() };
-    if (done.shots.length + done.falseStarts.length + done.noShots === 0) return setScreen('control');
+    if (done.shots.length + done.falseStarts.length + done.noShots === 0) return false;
     setSession(done);
-    setScreen('results');
     await storage.saveSession(done).catch(() => setNotice('Could not save this session to history.'));
+    return true;
   };
+
+  const endSession = async (s: Session) => setScreen((await saveSession(s)) ? 'results' : 'control');
 
   return (
     <div className="app">
@@ -73,40 +115,45 @@ export default function App() {
         </div>
       )}
 
-      {screen === 'splash' && <Splash onStart={() => setScreen(players.length || calibration ? 'control' : 'profiles')} onHistory={openHistory} />}
+      {screen === 'splash' && (
+        <Splash
+          onStart={() => setScreen(players.length || guns.length ? 'control' : 'profiles')}
+          onGunSetup={() => openCalibration('active')}
+          onHistory={openHistory}
+          gunName={activeGun?.name ?? null}
+        />
+      )}
 
       {screen === 'profiles' && (
         <ProfileCreation
           initialPlayers={players}
           maxPlayers={3}
           onComplete={saveProfiles}
-          onSkip={() => setScreen('calibration')}
+          onSkip={() => (guns.length ? setScreen('control') : openCalibration('new'))}
           onBack={() => setScreen('splash')}
         />
       )}
 
       {screen === 'calibration' && (
         <GunSoundCalibration
-          calibration={calibration}
+          key={`${calibTarget}-${activeId}`}
+          gun={calibTarget === 'active' ? activeGun : null}
           settings={settings}
-          onDone={(c) => {
-            setCalibration(c);
-            storage.saveCalibration(c);
-            setSettings((s) => ({ ...s, matching: c ? 'normal' : 'off' }));
-            setScreen('control');
-          }}
-          onBack={() => setScreen('profiles')}
+          onDone={calibrationDone}
+          onBack={() => setScreen(guns.length ? 'control' : 'splash')}
         />
       )}
 
       {screen === 'control' && (
         <SessionControl
           players={players}
-          calibration={calibration}
+          guns={guns}
+          activeGunId={activeId}
+          onSelectGun={(id) => saveGuns(guns, id)}
           settings={settings}
           onSettings={setSettings}
           onStart={startSession}
-          onCalibrate={() => setScreen('calibration')}
+          onCalibrate={openCalibration}
           onEditPlayers={() => setScreen('profiles')}
           onBack={() => setScreen('splash')}
         />
@@ -121,7 +168,12 @@ export default function App() {
           initialAuto={live.auto}
           calibration={calibration}
           settings={settings}
+          onModelUpdate={modelUpdated}
           onEnd={endSession}
+          onRecalibrate={async (s) => {
+            await saveSession(s);
+            openCalibration('active');
+          }}
         />
       )}
 

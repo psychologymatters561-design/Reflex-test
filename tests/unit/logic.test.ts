@@ -58,10 +58,13 @@ describe('random delay', () => {
 
 describe('detectorConfigFor', () => {
   it('derives the trigger level from calibration and clamps it', () => {
-    const model = { shots: [], others: [], threshold: 60, looMin: 80, otherMax: 40, quality: 'excellent' as const };
-    const cal = { version: 2 as const, model, minPeak: 0.4, meanPeakDbfs: -6, floorDbfs: -60, clipped: false, createdAt: 0 };
-    expect(detectorConfigFor('medium', cal).absMin).toBeCloseTo(0.12);
-    expect(detectorConfigFor('high', { ...cal, minPeak: 0.001 }).absMin).toBe(0.003);
-    expect(detectorConfigFor('low', null).absMin).toBe(0.1);
+    const model = { classes: { shot: [], cock: [], magazine: [], other: [] }, floor: 60, looMin: 80, nearestOther: 40, quality: 'excellent' as const };
+    const cal = { version: 3 as const, model, minPeak: 0.4, meanPeakDbfs: -6, floorDbfs: -60, clipped: false, createdAt: 0 };
+    // matching on: trigger ~18 dB below the quietest calibration shot (covers shooting from further away)
+    expect(detectorConfigFor('medium', cal, 'normal').absMin).toBeCloseTo(0.048);
+    expect(detectorConfigFor('high', { ...cal, minPeak: 0.001 }, 'normal').absMin).toBe(0.002);
+    // matching off: every trigger counts, so it stays stricter
+    expect(detectorConfigFor('medium', cal, 'off').absMin).toBeCloseTo(0.096);
+    expect(detectorConfigFor('low', null, 'off').absMin).toBe(0.08);
   });
 });

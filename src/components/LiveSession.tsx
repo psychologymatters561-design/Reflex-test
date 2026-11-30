@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { audioEngine, micErrorMessage } from '../audio/engine';
 import { AUTO_MAX_MISSES, AUTO_RESET_MS, detectorConfigFor, MATCH_STRICTNESS, randomDelaySec, testOverrides } from '../audio/config';
-import { classify, extractFeatures } from '../audio/features';
-import { RepTracker, type Judge } from '../audio/rep';
+import { CLASS_LABEL, classify, extractFeatures, teach, type SoundClass, type SoundFeatures } from '../audio/features';
+import { RepTracker, type Judge, type Judgement } from '../audio/rep';
 import { findPlayer, listenForCommand, voiceSupported } from '../services/voice';
 import { keepScreenOn, speak } from '../services/speech';
 import { fmtMs } from '../services/stats';
@@ -30,6 +30,9 @@ interface LiveSessionProps {
   calibration: CalibrationProfile | null;
   settings: SessionSettings;
   onEnd: (session: Session) => void;
+  /** A correction taught during the session updates the gun's sound model. */
+  onModelUpdate: (profile: CalibrationProfile) => void;
+  onRecalibrate: (session: Session) => void;
 }
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
@@ -43,7 +46,8 @@ interface Log {
 }
 
 export function LiveSession(props: LiveSessionProps) {
-  const { session, players, initialPlayerId, calibration, settings, onEnd } = props;
+  const { session, players, initialPlayerId, settings, onEnd } = props;
+  const cal = useRef(props.calibration);
   const [phase, setPhase] = useState<'standby' | 'result' | 'reset'>('standby');
   const [auto, setAuto] = useState(props.initialAuto);
   const [last, setLast] = useState<RepOutcome | null>(null);
@@ -53,13 +57,16 @@ export function LiveSession(props: LiveSessionProps) {
   const [heard, setHeard] = useState('');
   const [level, setLevel] = useState(0);
   const [resetLeft, setResetLeft] = useState(0);
-  const [ignored, setIgnored] = useState<{ count: number; last: number } | null>(null);
+  const [ignored, setIgnored] = useState<{ count: number; last: Judgement } | null>(null);
+  const [taught, setTaught] = useState('');
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [, rerender] = useReducer((x: number) => x + 1, 0);
 
   const log = useRef<Log>({ shots: [], falseStarts: [], noShots: 0, timeline: [] });
   const rep = useRef<{ tracker: RepTracker; cancel: () => void; waitMs: number } | null>(null);
+  /** The finished rep, kept so the user can correct a wrong verdict. */
+  const lastRep = useRef<{ tracker: RepTracker; id: string; kind: RepOutcome['kind'] } | null>(null);
   const token = useRef(0);
   const misses = useRef(0);
   const autoRef = useRef(auto);
@@ -93,6 +100,7 @@ export function LiveSession(props: LiveSessionProps) {
       setLast(null);
       setError('');
       setIgnored(null);
+      setTaught('');
       setPhase('standby');
       try {
         await audioEngine.start();
@@ -102,13 +110,15 @@ export function LiveSession(props: LiveSessionProps) {
         return;
       }
       if (my !== token.current) return;
-      audioEngine.configure(detectorConfigFor(settings.sensitivity, calibration));
+      const calibration = cal.current;
+      audioEngine.configure(detectorConfigFor(settings.sensitivity, calibration, settings.matching));
       const sr = audioEngine.sampleRate;
       const judge: Judge | null =
         calibration && settings.matching !== 'off'
           ? (snip) => {
-              const v = classify(extractFeatures(snip, sr), calibration.model, MATCH_STRICTNESS[settings.matching as 'normal' | 'strict']);
-              return { isShot: v.isShot, score: v.shotScore };
+              const features = extractFeatures(snip, sr);
+              const v = classify(features, calibration.model, MATCH_STRICTNESS[settings.matching as 'normal' | 'strict']);
+              return { isShot: v.isShot, score: v.shotScore, label: v.label, features };
             }
           : null;
       const delay = randomDelaySec();
@@ -123,11 +133,11 @@ export function LiveSession(props: LiveSessionProps) {
           sampleRate: sr,
           fallbackLatencyFrames: audioEngine.latencyFrames(),
           judge,
-          onIgnored: (score) => setIgnored((i) => ({ count: (i?.count ?? 0) + 1, last: score }))
+          onHeard: (j) => !j.isShot && setIgnored((i) => ({ count: (i?.count ?? 0) + 1, last: j }))
         })
       };
     },
-    [cancelRep, settings, calibration]
+    [cancelRep, settings]
   );
 
   const finish = useCallback(() => {
@@ -216,6 +226,7 @@ export function LiveSession(props: LiveSessionProps) {
           waitMs: Math.round(r.waitMs)
         };
         const L = log.current;
+        lastRep.current = { tracker: r.tracker, id: base.id, kind: out.kind };
         if (out.kind === 'shot') {
           L.shots.push({ ...base, reactionTimeMs: out.reactionMs, confidence: out.confidence, timing: out.timing, peakDbfs: out.peakDbfs });
           L.timeline.unshift({ id: base.id, who: p.name, kind: out.kind, text: fmtMs(out.reactionMs) });
@@ -262,6 +273,62 @@ export function LiveSession(props: LiveSessionProps) {
     });
   }, [auto, handsFree, phase, isQuick, players]);
 
+  /** Learn one labelled example from the last rep and save it to the gun profile. */
+  const learn = (cls: SoundClass, features: SoundFeatures) => {
+    if (!cal.current) return;
+    cal.current = { ...cal.current, model: teach(cal.current.model, cls, features) };
+    props.onModelUpdate(cal.current);
+  };
+
+  const dropRecord = (id: string) => {
+    const L = log.current;
+    L.shots = L.shots.filter((x) => x.id !== id);
+    L.falseStarts = L.falseStarts.filter((x) => x.id !== id);
+    L.timeline = L.timeline.filter((x) => x.id !== id);
+  };
+
+  /** "No shot", but the user did fire: learn the most shot-like sound and record its time. */
+  const teachMissedShot = () => {
+    const lr = lastRep.current;
+    const m = lr?.tracker.likelyMissedShot();
+    if (!lr || !m || lr.kind !== 'no-shot') return;
+    learn('shot', m.sound.judgement.features);
+    const L = log.current;
+    const p = playerFor(who.current.playerId);
+    L.noShots = Math.max(0, L.noShots - 1);
+    const timing = lr.tracker.timingSource;
+    L.shots.push({
+      id: lr.id,
+      timestamp: Date.now(),
+      posture: who.current.posture,
+      playerId: p.id,
+      playerName: p.name,
+      waitMs: 0,
+      reactionTimeMs: m.reactionMs,
+      confidence: m.sound.judgement.score,
+      timing,
+      peakDbfs: m.sound.judgement.features.peakDb
+    });
+    L.timeline = L.timeline.map((t) => (t.id === lr.id ? { ...t, kind: 'shot', text: fmtMs(m.reactionMs) } : t));
+    lastRep.current = { ...lr, kind: 'shot' };
+    setLast({ kind: 'shot', reactionMs: m.reactionMs, timing, confidence: m.sound.judgement.score, peakDbfs: m.sound.judgement.features.peakDb });
+    setTaught(`Learned ✓ This sound is now known as your shot. Time recorded: ${fmtMs(m.reactionMs)}.`);
+    rerender();
+  };
+
+  /** A shot / false start that was really cocking, the magazine or another sound. */
+  const teachNotShot = (cls: SoundClass) => {
+    const lr = lastRep.current;
+    const culprit = lr?.tracker.heard.filter((h) => h.judgement.isShot).at(-1);
+    if (!lr || !culprit || (lr.kind !== 'shot' && lr.kind !== 'false-start')) return;
+    learn(cls, culprit.judgement.features);
+    dropRecord(lr.id);
+    lastRep.current = null;
+    setLast(null);
+    setTaught(`Learned ✓ That was ${CLASS_LABEL[cls]}, not a shot. It won't count next time. This rep was discarded.`);
+    rerender();
+  };
+
   const toggleAuto = (on: boolean) => {
     setNotice('');
     setAuto(on);
@@ -289,11 +356,24 @@ export function LiveSession(props: LiveSessionProps) {
               </span>
             </div>
           </div>
-          {!auto && (
-            <button className="btn danger" onClick={finish}>
-              ⏹ End session
+          <div className="row">
+            <button
+              className="btn ghost small"
+              onClick={() => {
+                cancelRep();
+                const L = log.current;
+                props.onRecalibrate({ ...session, auto: session.auto || autoRef.current, shots: L.shots, falseStarts: L.falseStarts, noShots: L.noShots });
+              }}
+              data-testid="live-recalibrate"
+            >
+              🎯 Recalibrate
             </button>
-          )}
+            {!auto && (
+              <button className="btn danger" onClick={finish}>
+                ⏹ End session
+              </button>
+            )}
+          </div>
         </div>
 
         {auto && (
@@ -312,7 +392,7 @@ export function LiveSession(props: LiveSessionProps) {
               <LevelMeter level={level} />
               {ignored && (
                 <p className="muted small" data-testid="ignored">
-                  🔇 Ignored {plural(ignored.count, 'sound')} that didn't match your gun (last: {ignored.last}% match)
+                  👂 Heard {CLASS_LABEL[ignored.last.label]} (ignored{ignored.count > 1 ? `, ${ignored.count} sounds so far` : ''})
                 </p>
               )}
               {!auto && (
@@ -363,6 +443,29 @@ export function LiveSession(props: LiveSessionProps) {
             </>
           )}
           {phase === 'result' && !last && <div className="standby idle">Ready</div>}
+          {showResult && cal.current && settings.matching !== 'off' && last?.kind === 'no-shot' && lastRep.current?.tracker.likelyMissedShot() && (
+            <div className="teach" data-testid="teach-missed">
+              <span>Did you fire? It heard a sound it wasn't sure about.</span>
+              <button className="btn primary small" onClick={teachMissedShot}>
+                💥 Yes, that was my shot: learn it
+              </button>
+            </div>
+          )}
+          {showResult && cal.current && settings.matching !== 'off' && (last?.kind === 'shot' || last?.kind === 'false-start') && (
+            <div className="teach" data-testid="teach-wrong">
+              <span>Wrong sound? It was:</span>
+              {(['cock', 'magazine', 'other'] as const).map((c) => (
+                <button key={c} className="btn ghost small" onClick={() => teachNotShot(c)}>
+                  {CLASS_LABEL[c]}
+                </button>
+              ))}
+            </div>
+          )}
+          {taught && (
+            <p className="ok" data-testid="taught">
+              {taught}
+            </p>
+          )}
           {phase === 'reset' && (
             <p className="reset" data-testid="reset">
               Next rep in {resetLeft}s · reset now{voiceSupported() ? ' · say “stop” to end' : ''}

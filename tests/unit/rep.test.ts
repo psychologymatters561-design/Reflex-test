@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { RepTracker, type Judge, type RepParams } from '../../src/audio/rep';
 import { buildModel, classify, extractFeatures } from '../../src/audio/features';
-import { addBeep, addCocking, addMusicBed, addShot, addSnare, featuresOf, FS, noise, runRep } from './signals';
+import { detectorConfigFor } from '../../src/audio/config';
+import { addBeep, addCocking, addFarShot, addMagazine, addMusicBed, addShot, addSnare, featuresOf, FS, noise, runRep } from './signals';
 
 const CFG = { ratio: 10, absMin: 0.05, refractoryMs: 50 };
 const LAT = 0.037; // pretend speaker + mic latency: 37 ms
@@ -82,25 +83,30 @@ describe('RepTracker', () => {
 });
 
 describe('RepTracker with a calibrated gun', () => {
-  const model = buildModel(
-    [1, 2, 3, 4, 5].map((k) => featuresOf((s) => addShot(s, 0.35, 0.5 + k * 0.03, 10 + k, k), k)),
-    [11, 12, 13].map((k) => featuresOf((s) => addCocking(s, 0.35, 0.15, k), k))
-  );
-  const judge: Judge = (snip) => {
-    const v = classify(extractFeatures(snip, FS), model);
-    return { isShot: v.isShot, score: v.shotScore };
+  const model = buildModel({
+    shot: [1, 2, 3, 4, 5].map((k) => featuresOf((s) => addShot(s, 0.35, 0.5 + k * 0.03, 10 + k, k), k)),
+    cock: [11, 12, 13].map((k) => featuresOf((s) => addCocking(s, 0.35, 0.15, k), k)),
+    magazine: [14, 15, 16].map((k) => featuresOf((s) => addMagazine(s, 0.35, 0.2, k), k)),
+    other: []
+  });
+  const judgeWith = (strictness: number): Judge => (snip) => {
+    const features = extractFeatures(snip, FS);
+    const v = classify(features, model, strictness);
+    return { isShot: v.isShot, score: v.shotScore, label: v.label, features };
   };
+  const judge = judgeWith(0);
 
-  it('ignores cocking during the wait (no false start) and times the real shot', () => {
+  it('ignores cocking and the magazine during the wait (no false start) and times the real shot', () => {
     const sig = noise(3, 0.001);
-    addCocking(sig, 0.4, 0.15, 81);
+    addCocking(sig, 0.3, 0.15, 81);
+    addMagazine(sig, 0.6, 0.2, 89);
     addBeep(sig, SCHEDULED + LAT);
     addShot(sig, SCHEDULED + LAT + 0.31, 0.55, 12, 82);
     const t = tracker({ judge });
     const out = runRep(sig, t, CFG);
     expect(out?.kind).toBe('shot');
     expect(out?.kind === 'shot' && Math.abs(out.reactionMs - 310)).toBeLessThan(2);
-    expect(t.ignored).toBeGreaterThanOrEqual(1);
+    expect(t.heard.map((h) => h.judgement.label)).toEqual(expect.arrayContaining(['cock', 'magazine', 'shot']));
   });
 
   it('skips a cocking sound right after the beep and waits for the shot', () => {
@@ -110,6 +116,15 @@ describe('RepTracker with a calibrated gun', () => {
     addShot(sig, SCHEDULED + LAT + 0.42, 0.55, 12, 84);
     const out = runRep(sig, tracker({ judge }), CFG);
     expect(out?.kind === 'shot' && Math.abs(out.reactionMs - 420)).toBeLessThan(2);
+  });
+
+  it('catches a shot fired from 5 ft (much quieter than calibration) with the calibrated trigger level', () => {
+    const cal = { version: 3 as const, model, minPeak: 0.5, meanPeakDbfs: -5, floorDbfs: -60, clipped: false, createdAt: 0 };
+    const sig = noise(3, 0.001);
+    addBeep(sig, SCHEDULED + LAT);
+    addFarShot(sig, SCHEDULED + LAT + 0.27, 0.08, 90);
+    const out = runRep(sig, tracker({ judge }), detectorConfigFor('medium', cal, 'normal'));
+    expect(out?.kind === 'shot' && Math.abs(out.reactionMs - 270)).toBeLessThan(2);
   });
 
   it('ignores music (drum hits over a chord) before and after the beep', () => {
@@ -127,5 +142,15 @@ describe('RepTracker with a calibrated gun', () => {
     const sig = noise(3, 0.001);
     addShot(sig, 0.6, 0.55, 12, 88);
     expect(runRep(sig, tracker({ judge }), CFG)?.kind).toBe('false-start');
+  });
+
+  it('after a missed shot, points at the sound that was most likely the shot, with its time', () => {
+    const sig = noise(8, 0.001);
+    addBeep(sig, SCHEDULED + LAT);
+    addShot(sig, SCHEDULED + LAT + 0.33, 0.55, 12, 91);
+    const t = tracker({ judge: judgeWith(100) }); // impossibly strict: the shot is rejected
+    expect(runRep(sig, t, CFG)?.kind).toBe('no-shot');
+    const m = t.likelyMissedShot();
+    expect(m && Math.abs(m.reactionMs - 330)).toBeLessThan(2);
   });
 });

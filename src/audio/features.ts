@@ -1,16 +1,30 @@
 /**
- * Sound recognition: is this transient YOUR shot, or cocking / handling / music?
+ * Sound recognition: what is this sound — YOUR shot, cocking, the magazine, or something else?
  *
- * Each sound becomes three features:
- *  - spec:   spectral shape (1/3-octave log energies, level removed, dB), Welch-averaged
- *  - env:    loudness envelope over 80 ms in 4 ms frames (dB relative to its own peak).
- *            A shot is one sharp burst with a decay; cocking is click-clack; music is sustained.
- *  - peakDb: how loud it reached the mic. At a fixed distance your shots hit a consistent level.
+ * Each sound becomes two loudness-independent features (so a shot from 5 ft matches a shot
+ * from 1 ft):
+ *  - spec: spectral shape of the attack (1/3-octave dB, level removed, 2 Welch windows ≈ 32 ms)
+ *  - env:  loudness envelope over the first 40 ms in 2 ms steps (mostly the direct sound, little
+ *          room echo), dB relative to its own peak, floored at
+ *          −35 dB so room reverb (stronger at a distance) barely matters.
+ *          A shot is one burst with a decay; cocking is click-clack; a magazine is a thud-click.
+ * peakDb is kept for information and for the trigger level only — never for matching.
  *
- * The model keeps every calibration shot and every recorded non-shot as templates
- * (nearest-neighbour), and picks its threshold from how well the two groups separate.
+ * The model keeps every calibration example per class and labels a new sound by the class it
+ * is closest to (nearest neighbour). It counts as a shot only if "shot" wins by a margin and the
+ * sound is at least as shot-like as the floor learned from the non-shot examples.
  */
 import { fft, SNIPPET_PRE } from './dsp';
+
+export type SoundClass = 'shot' | 'cock' | 'magazine' | 'other';
+export const SOUND_CLASSES: SoundClass[] = ['shot', 'cock', 'magazine', 'other'];
+export const CLASS_LABEL: Record<SoundClass | 'unknown', string> = {
+  shot: '💥 shot',
+  cock: '🔫 cocking',
+  magazine: '📥 magazine',
+  other: '🎵 other sound',
+  unknown: '❔ unknown sound'
+};
 
 export interface SoundFeatures {
   spec: number[];
@@ -21,31 +35,30 @@ export interface SoundFeatures {
 export type MatchQuality = 'excellent' | 'good' | 'weak' | 'untested';
 
 export interface SoundModel {
-  shots: SoundFeatures[];
-  others: SoundFeatures[];
-  /** Score (0–100) a sound needs to count as a shot. */
-  threshold: number;
-  /** Lowest score of a calibration shot against the other shots. */
+  classes: Record<SoundClass, SoundFeatures[]>;
+  /** A sound needs at least this shot similarity (0–100) to count as a shot. */
+  floor: number;
+  /** How alike the calibration shots are (lowest leave-one-out score). */
   looMin: number;
-  /** Highest score of a recorded non-shot against the shots (null if none recorded). */
-  otherMax: number | null;
+  /** The most shot-like any recorded non-shot ever was (null: none recorded). */
+  nearestOther: number | null;
   quality: MatchQuality;
 }
 
 export interface Verdict {
+  label: SoundClass | 'unknown';
   isShot: boolean;
   shotScore: number;
-  otherScore: number;
+  scores: Record<SoundClass, number>;
 }
 
 const FFT_N = 1024;
 const WELCH_HOP = 512;
-const WELCH_FRAMES = 4;
+const WELCH_FRAMES = 2;
 const ENV_FRAMES = 20;
-const ENV_FRAME_SEC = 0.004;
-const ENV_FLOOR_DB = -50;
-/** A shot must beat its closest non-shot template by this many points. */
-const OTHER_MARGIN = 3;
+const ENV_FRAME_SEC = 0.002;
+const ENV_FLOOR_DB = -35;
+const UNKNOWN_BELOW = 40;
 
 export function thirdOctaveEdges(fs: number): number[] {
   const top = Math.min(16000, fs / 2);
@@ -102,65 +115,96 @@ export function extractFeatures(snippet: Float32Array, fs: number, pre = SNIPPET
   return { spec, env, peakDb: 20 * Math.log10(Math.max(peak, 1e-9)) };
 }
 
-const clamp01 = (x: number) => Math.max(0, Math.min(1, x));
+const clamp = (x: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, x));
 const meanAbsDiff = (a: number[], b: number[]) => a.reduce((s, v, i) => s + Math.abs(v - (b[i] ?? 0)), 0) / Math.max(a.length, 1);
 
-/** Similarity of two sounds, 0–100. */
+/** Similarity of two sounds, 0–100, independent of how loud they were. */
 export function compareFeatures(a: SoundFeatures, b: SoundFeatures): number {
-  const specSim = clamp01(1 - meanAbsDiff(a.spec, b.spec) / 10);
-  const envSim = clamp01(1 - meanAbsDiff(a.env, b.env) / 15);
-  const levelSim = clamp01(1 - Math.max(0, Math.abs(a.peakDb - b.peakDb) - 4) / 14);
-  return 100 * (0.4 * specSim + 0.4 * envSim + 0.2 * levelSim);
+  const specSim = clamp(1 - meanAbsDiff(a.spec, b.spec) / 10, 0, 1);
+  const envSim = clamp(1 - meanAbsDiff(a.env, b.env) / 12, 0, 1);
+  return 100 * (0.55 * specSim + 0.45 * envSim);
 }
 
 export const bestScore = (f: SoundFeatures, set: SoundFeatures[]): number =>
   set.reduce((m, s) => Math.max(m, compareFeatures(f, s)), 0);
 
-export function buildModel(shots: SoundFeatures[], recordedOthers: SoundFeatures[]): SoundModel {
+export const emptyClasses = (): Record<SoundClass, SoundFeatures[]> => ({ shot: [], cock: [], magazine: [], other: [] });
+
+export function buildModel(input: Record<SoundClass, SoundFeatures[]>): SoundModel {
+  const shots = input.shot;
   const loo = shots.length > 1 ? shots.map((s, i) => bestScore(s, shots.filter((_, j) => j !== i))) : [100];
   const looMin = Math.min(...loo);
-  // A "non-shot" that resembles the shots more than they resemble each other was probably a shot.
-  const others = recordedOthers.filter((o) => bestScore(o, shots) < looMin);
-  const otherMax = others.length ? Math.max(...others.map((o) => bestScore(o, shots))) : null;
-  let threshold: number;
+  const classes = emptyClasses();
+  classes.shot = shots;
+  let nearestOther: number | null = null;
+  for (const c of ['cock', 'magazine', 'other'] as const) {
+    // A "non-shot" that resembles the shots more than they resemble each other was probably a shot.
+    classes[c] = input[c].filter((o) => shots.length === 0 || bestScore(o, shots) < looMin);
+    for (const o of classes[c]) nearestOther = Math.max(nearestOther ?? 0, bestScore(o, shots));
+  }
+  let floor: number;
   let quality: MatchQuality;
-  if (otherMax === null) {
-    threshold = looMin - 15;
+  // The floor guards against sounds the model has never heard (they sit near the non-shots),
+  // while leaving room for the same shot from further away (≈10 points lower than up close).
+  if (nearestOther === null) {
+    floor = clamp(looMin - 28, 45, 70);
     quality = 'untested';
   } else {
-    const gap = looMin - otherMax;
-    threshold = gap > 0 ? otherMax + gap / 2 : looMin - 3;
-    quality = gap >= 20 ? 'excellent' : gap >= 10 ? 'good' : 'weak';
+    floor = clamp(Math.min(Math.max(nearestOther + 8, looMin - 30), looMin - 10), 45, 80);
+    const gap = looMin - nearestOther;
+    quality = gap >= 25 ? 'excellent' : gap >= 12 ? 'good' : 'weak';
   }
-  return { shots, others, threshold: Math.max(35, Math.min(92, threshold)), looMin, otherMax, quality };
+  return { classes, floor, looMin, nearestOther, quality };
 }
 
-/** strictness: 0 = normal, positive = stricter (fewer false shots, more risk of missing real ones). */
+/** Adds one labelled example (a correction from the user) and re-learns. */
+export function teach(model: SoundModel, cls: SoundClass, f: SoundFeatures): SoundModel {
+  const classes = { ...model.classes, [cls]: [...model.classes[cls], f].slice(-40) };
+  return buildModel(classes);
+}
+
+/** strictness: 0 = normal; higher = fewer false shots, more risk of missing a real one. */
 export function classify(f: SoundFeatures, model: SoundModel, strictness = 0): Verdict {
-  const shotScore = bestScore(f, model.shots);
-  const otherScore = model.others.length ? bestScore(f, model.others) : 0;
-  return {
-    isShot: shotScore >= model.threshold + strictness && shotScore >= otherScore + OTHER_MARGIN,
-    shotScore: Math.round(shotScore),
-    otherScore: Math.round(otherScore)
-  };
+  const scores = { shot: 0, cock: 0, magazine: 0, other: 0 } as Record<SoundClass, number>;
+  for (const c of SOUND_CLASSES) scores[c] = Math.round(bestScore(f, model.classes[c]));
+  let label: SoundClass | 'unknown' = 'unknown';
+  let top = UNKNOWN_BELOW - 1;
+  for (const c of SOUND_CLASSES) {
+    if (model.classes[c].length && scores[c] > top) {
+      top = scores[c];
+      label = c;
+    }
+  }
+  const bestNonShot = Math.max(scores.cock, scores.magazine, scores.other);
+  const isShot = scores.shot >= model.floor + strictness && scores.shot >= bestNonShot + 3 + strictness / 2;
+  return { label: isShot ? 'shot' : label === 'shot' ? 'unknown' : label, isShot, shotScore: scores.shot, scores };
 }
 
 /**
- * Picks the real shots out of everything heard while the user fired (they may cock between
- * shots). Starts from the loudest sound, then grows a cluster of sounds that resemble the
- * shots already accepted, are within 12 dB of the loudest, and don't sound like a recorded
- * non-shot. Cocking clicks fail the resemblance test even when they are nearly as loud.
+ * Picks the real shots out of everything heard while the user fired. Sounds that match the
+ * recorded cocking / magazine / background examples are dropped; then the cluster is grown from
+ * the most typical remaining sound (not the loudest — cocking near the phone can be louder than a
+ * shot from 5 ft).
  */
-export function pickShots(candidates: SoundFeatures[], others: SoundFeatures[]): SoundFeatures[] {
-  if (candidates.length === 0) return [];
-  const loudest = candidates.reduce((a, b) => (b.peakDb > a.peakDb ? b : a));
-  const cluster = [loudest];
+export function pickShots(candidates: SoundFeatures[], negatives: SoundFeatures[]): SoundFeatures[] {
+  // Drop sounds that strongly match a recorded cocking / magazine / background example —
+  // unless that would leave too few to be the shots (then a real shot was probably recorded
+  // as a "non-shot" by mistake, and the filter can't be trusted).
+  const notNegative = candidates.filter((c) => negatives.length === 0 || bestScore(c, negatives) < 72);
+  const pool = notNegative.length >= 3 ? notNegative : candidates;
+  if (pool.length === 0) return [];
+  const typicality = (c: SoundFeatures) => {
+    const s = pool.filter((x) => x !== c).map((x) => compareFeatures(c, x)).sort((a, b) => b - a);
+    const k = Math.min(3, s.length);
+    return k ? s.slice(0, k).reduce((a, b) => a + b, 0) / k : 0;
+  };
+  const seed = pool.reduce((a, b) => (typicality(b) > typicality(a) ? b : a));
+  const cluster = [seed];
   for (let grew = true; grew; ) {
     grew = false;
-    for (const c of candidates) {
-      if (cluster.includes(c) || c.peakDb < loudest.peakDb - 12) continue;
-      if (bestScore(c, cluster) >= 70 && (others.length === 0 || bestScore(c, others) < 80)) {
+    for (const c of pool) {
+      if (cluster.includes(c) || c.peakDb < seed.peakDb - 24) continue;
+      if (bestScore(c, cluster) >= 65) {
         cluster.push(c);
         grew = true;
       }

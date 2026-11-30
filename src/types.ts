@@ -52,7 +52,7 @@ export interface FalseStart {
 }
 
 export interface CalibrationProfile {
-  version: 2;
+  version: 3;
   model: SoundModel;
   /** Quietest calibration shot (linear peak): sets the trigger level. */
   minPeak: number;
@@ -60,6 +60,13 @@ export interface CalibrationProfile {
   floorDbfs: number;
   clipped: boolean;
   createdAt: number;
+}
+
+/** One calibrated gun. Several can be kept; one is active. */
+export interface GunProfile {
+  id: string;
+  name: string;
+  profile: CalibrationProfile;
 }
 
 export interface SessionSettings {
