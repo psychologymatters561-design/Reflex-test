@@ -2,12 +2,21 @@
 
 A browser shot timer for reflex training. Say **“start session”**. After a **random 1–50 s** wait with no countdown, the app beeps. It then measures how long it takes you to fire. It's tuned for **airsoft and other sharp sounds** (claps, cap guns, dry-fire clicks). No backend and no API keys. Profiles, calibration and history are stored on the device (IndexedDB / localStorage).
 
+**▶ Live app: https://psychologymatters561-design.github.io/Reflex-test/**
+
+Open it on your phone, allow the microphone, and calibrate. Every push to `main` redeploys it automatically (`.github/workflows/deploy.yml`).
+
+## Run it locally
+
+Requires **Node.js 22.12 or newer**. Check with `node -v`; `nvm use` picks the version from `.nvmrc`.
+
 ```bash
 npm install
 npm run dev          # http://localhost:5173
 npm run dev:phone    # HTTPS on your LAN, so a phone can use the mic
 npm test             # unit tests (DSP, timing, parser, stats)
 npm run e2e          # Playwright end-to-end in Chromium with a simulated mic
+E2E_BASE=/Reflex-test/ npm run e2e   # same, served exactly as GitHub Pages serves it
 npm run build        # type-check + production build into dist/
 ```
 

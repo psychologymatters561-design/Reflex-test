@@ -75,7 +75,7 @@ test('full flow: profile → calibration → timed reps → false start → resu
   page.on('pageerror', (e) => errors.push(e.message));
   page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
   await page.addInitScript(installFakeMic);
-  await page.goto('/');
+  await page.goto('./');
 
   // Splash → profiles (fake camera)
   await page.getByRole('button', { name: 'Start', exact: true }).click();
@@ -141,7 +141,7 @@ test('full flow: profile → calibration → timed reps → false start → resu
 
 test('quick test without profiles or calibration', async ({ page }) => {
   await page.addInitScript(installFakeMic);
-  await page.goto('/');
+  await page.goto('./');
   await page.getByRole('button', { name: 'Start', exact: true }).click();
   await page.getByRole('button', { name: /Skip: Quick Test only/ }).click();
   await page.getByRole('button', { name: /Continue without calibration/ }).click();
