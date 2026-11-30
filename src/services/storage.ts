@@ -4,7 +4,7 @@ const DB_NAME = 'ReflexTestDB';
 const DB_VERSION = 1;
 const SESSIONS = 'sessions';
 const PLAYERS = 'players';
-const CALIBRATION_KEY = 'reflex.calibration.v1';
+const CALIBRATION_KEY = 'reflex.calibration.v2';
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
@@ -51,7 +51,8 @@ export const storage = {
   loadCalibration(): CalibrationProfile | null {
     try {
       const raw = localStorage.getItem(CALIBRATION_KEY);
-      return raw ? (JSON.parse(raw) as CalibrationProfile) : null;
+      const c = raw ? (JSON.parse(raw) as CalibrationProfile) : null;
+      return c?.version === 2 ? c : null;
     } catch {
       return null;
     }

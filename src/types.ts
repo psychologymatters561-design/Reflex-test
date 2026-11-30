@@ -1,3 +1,5 @@
+import type { SoundModel } from './audio/features';
+
 export interface Player {
   id: string;
   name: string;
@@ -15,6 +17,8 @@ export const POSTURES = {
 
 export type PostureKey = keyof typeof POSTURES;
 export type Sensitivity = 'low' | 'medium' | 'high';
+/** off = every sharp sound counts; normal/strict = only sounds matching the calibrated gun. */
+export type Matching = 'off' | 'normal' | 'strict';
 /** acoustic = beep and shot both timed from the mic (latency cancels). estimated = beep not heard; latency guessed. */
 export type TimingSource = 'acoustic' | 'estimated';
 
@@ -48,19 +52,19 @@ export interface FalseStart {
 }
 
 export interface CalibrationProfile {
-  template: number[];
+  version: 2;
+  model: SoundModel;
+  /** Quietest calibration shot (linear peak): sets the trigger level. */
   minPeak: number;
   meanPeakDbfs: number;
   floorDbfs: number;
-  consistency: number;
-  shots: number;
   clipped: boolean;
   createdAt: number;
 }
 
 export interface SessionSettings {
   sensitivity: Sensitivity;
-  strictMatch: boolean;
+  matching: Matching;
 }
 
 export interface Session {
@@ -72,6 +76,8 @@ export interface Session {
   shots: Shot[];
   falseStarts: FalseStart[];
   noShots: number;
+  /** Ran in hands-free auto mode (back-to-back reps until stopped). */
+  auto: boolean;
   settings: SessionSettings & { calibrated: boolean; minDelayS: number; maxDelayS: number };
 }
 

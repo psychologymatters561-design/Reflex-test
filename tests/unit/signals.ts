@@ -1,4 +1,5 @@
 import { ShotDetector, type DetectorConfig, type DetectorEvent } from '../../src/audio/dsp';
+import { extractFeatures, type SoundFeatures } from '../../src/audio/features';
 import type { RepTracker } from '../../src/audio/rep';
 import type { RepOutcome } from '../../src/types';
 
@@ -99,4 +100,50 @@ export function runRep(sig: Float32Array, tracker: RepTracker, cfg: Partial<Dete
     }
   }
   return outcome;
+}
+
+/** Cocking / racking: two short metallic clicks ~90 ms apart (slide back, slide forward). */
+export function addCocking(sig: Float32Array, atSec: number, amp = 0.15, seed = 31, gapMs = 90): number {
+  const r = rng(seed);
+  const start = Math.round(atSec * FS);
+  for (const [off, a] of [
+    [0, amp],
+    [Math.round((gapMs / 1000) * FS), amp * 0.8]
+  ] as const) {
+    let prev = 0;
+    for (let i = 0; i < FS * 0.03 && start + off + i < sig.length; i++) {
+      const n = 2 * r() - 1;
+      sig[start + off + i] += a * Math.exp(-i / (0.0015 * FS)) * (n - prev); // first difference = bright click
+      prev = n;
+    }
+  }
+  return start;
+}
+
+/** A snare-like drum hit from music: noise + 200 Hz body, slow 60 ms decay. */
+export function addSnare(sig: Float32Array, atSec: number, amp = 0.4, seed = 51): number {
+  const r = rng(seed);
+  const start = Math.round(atSec * FS);
+  for (let i = 0; i < FS * 0.3 && start + i < sig.length; i++) {
+    const t = i / FS;
+    sig[start + i] += amp * Math.exp(-t / 0.06) * (0.6 * (2 * r() - 1) + 0.6 * Math.sin(2 * Math.PI * 200 * t));
+  }
+  return start;
+}
+
+/** A sustained music bed (chord), the kind that raises the background level. */
+export function addMusicBed(sig: Float32Array, amp = 0.02): void {
+  for (let i = 0; i < sig.length; i++) {
+    const t = i / FS;
+    sig[i] += amp * (Math.sin(2 * Math.PI * 330 * t) + Math.sin(2 * Math.PI * 415 * t) + Math.sin(2 * Math.PI * 494 * t));
+  }
+}
+
+/** Features of the first transient in a signal (for building/testing the sound model). */
+export function featuresOf(add: (s: Float32Array) => void, seed = 3): SoundFeatures {
+  const sig = noise(0.8, 0.0005, seed);
+  add(sig);
+  const ev = detect(sig, { ratio: 7, absMin: 0.005, refractoryMs: 250 }).find((e) => e.type === 'transient');
+  if (!ev || ev.type !== 'transient') throw new Error('no transient');
+  return extractFeatures(ev.snippet, FS);
 }

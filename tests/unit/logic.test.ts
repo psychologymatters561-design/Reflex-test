@@ -13,7 +13,11 @@ describe('parseCommand', () => {
     ['start session for Alex', { type: 'start', playerName: 'alex' }],
     ['Start the session for Mary Jane', { type: 'start', playerName: 'mary jane' }],
     ['end session', { type: 'end' }],
-    ['stop the session', { type: 'end' }]
+    ['stop the session', { type: 'end' }],
+    ['stop', { type: 'end' }],
+    ['auto mode', { type: 'auto' }],
+    ['Start auto mode', { type: 'auto' }],
+    ['go automatic', { type: 'auto' }]
   ])('%s', (text, expected) => expect(parseCommand(text)).toEqual(expected));
 
   it.each(['bring it', 'start', 'session', 'start the session for in 5 seconds?'.replace('for in 5 seconds?', 'in 5 seconds')])(
@@ -54,8 +58,9 @@ describe('random delay', () => {
 
 describe('detectorConfigFor', () => {
   it('derives the trigger level from calibration and clamps it', () => {
-    const cal = { template: [], minPeak: 0.4, meanPeakDbfs: -6, floorDbfs: -60, consistency: 90, shots: 3, clipped: false, createdAt: 0 };
-    expect(detectorConfigFor('medium', cal).absMin).toBeCloseTo(0.14);
+    const model = { shots: [], others: [], threshold: 60, looMin: 80, otherMax: 40, quality: 'excellent' as const };
+    const cal = { version: 2 as const, model, minPeak: 0.4, meanPeakDbfs: -6, floorDbfs: -60, clipped: false, createdAt: 0 };
+    expect(detectorConfigFor('medium', cal).absMin).toBeCloseTo(0.12);
     expect(detectorConfigFor('high', { ...cal, minPeak: 0.001 }).absMin).toBe(0.003);
     expect(detectorConfigFor('low', null).absMin).toBe(0.1);
   });

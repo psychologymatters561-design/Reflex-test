@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { audioEngine, micErrorMessage } from '../audio/engine';
-import { bandFeatures } from '../audio/dsp';
-import { detectorConfigFor, randomDelaySec } from '../audio/config';
-import { RepTracker } from '../audio/rep';
+import { AUTO_MAX_MISSES, AUTO_RESET_MS, detectorConfigFor, MATCH_STRICTNESS, randomDelaySec, testOverrides } from '../audio/config';
+import { classify, extractFeatures } from '../audio/features';
+import { RepTracker, type Judge } from '../audio/rep';
 import { findPlayer, listenForCommand, voiceSupported } from '../services/voice';
+import { keepScreenOn, speak } from '../services/speech';
 import { fmtMs } from '../services/stats';
 import {
   POSTURES,
@@ -25,12 +26,14 @@ interface LiveSessionProps {
   players: Player[];
   initialPlayerId: string;
   initialHandsFree: boolean;
+  initialAuto: boolean;
   calibration: CalibrationProfile | null;
   settings: SessionSettings;
   onEnd: (session: Session) => void;
 }
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const spoken = (o: RepOutcome) => (o.kind === 'shot' ? String(Math.round(o.reactionMs)) : o.kind === 'false-start' ? 'False start' : 'No shot');
 
 interface Log {
   shots: Shot[];
@@ -39,24 +42,34 @@ interface Log {
   timeline: Array<{ id: string; who: string; text: string; kind: RepOutcome['kind'] }>;
 }
 
-export function LiveSession({ session, players, initialPlayerId, initialHandsFree, calibration, settings, onEnd }: LiveSessionProps) {
-  const [phase, setPhase] = useState<'standby' | 'result'>('standby');
+export function LiveSession(props: LiveSessionProps) {
+  const { session, players, initialPlayerId, calibration, settings, onEnd } = props;
+  const [phase, setPhase] = useState<'standby' | 'result' | 'reset'>('standby');
+  const [auto, setAuto] = useState(props.initialAuto);
   const [last, setLast] = useState<RepOutcome | null>(null);
   const [playerId, setPlayerId] = useState(initialPlayerId);
   const [posture, setPosture] = useState<PostureKey>('standby');
-  const [handsFree, setHandsFree] = useState(initialHandsFree && voiceSupported());
+  const [handsFree, setHandsFree] = useState(props.initialHandsFree && voiceSupported());
   const [heard, setHeard] = useState('');
   const [level, setLevel] = useState(0);
+  const [resetLeft, setResetLeft] = useState(0);
+  const [ignored, setIgnored] = useState<{ count: number; last: number } | null>(null);
+  const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [, rerender] = useReducer((x: number) => x + 1, 0);
 
   const log = useRef<Log>({ shots: [], falseStarts: [], noShots: 0, timeline: [] });
   const rep = useRef<{ tracker: RepTracker; cancel: () => void; waitMs: number } | null>(null);
   const token = useRef(0);
+  const misses = useRef(0);
+  const autoRef = useRef(auto);
   const who = useRef({ playerId, posture });
   useEffect(() => {
     who.current = { playerId, posture };
-  }, [playerId, posture]);
+    autoRef.current = auto;
+  }, [playerId, posture, auto]);
+
+  useEffect(() => keepScreenOn(), []);
 
   const isQuick = session.mode === 'quick';
   const playerFor = useCallback(
@@ -79,6 +92,7 @@ export function LiveSession({ session, players, initialPlayerId, initialHandsFre
       if (nextPlayerId) setPlayerId(nextPlayerId);
       setLast(null);
       setError('');
+      setIgnored(null);
       setPhase('standby');
       try {
         await audioEngine.start();
@@ -90,6 +104,13 @@ export function LiveSession({ session, players, initialPlayerId, initialHandsFre
       if (my !== token.current) return;
       audioEngine.configure(detectorConfigFor(settings.sensitivity, calibration));
       const sr = audioEngine.sampleRate;
+      const judge: Judge | null =
+        calibration && settings.matching !== 'off'
+          ? (snip) => {
+              const v = classify(extractFeatures(snip, sr), calibration.model, MATCH_STRICTNESS[settings.matching as 'normal' | 'strict']);
+              return { isShot: v.isShot, score: v.shotScore };
+            }
+          : null;
       const delay = randomDelaySec();
       const startFrame = audioEngine.nowFrame();
       const beep = audioEngine.scheduleBeep(delay);
@@ -101,14 +122,78 @@ export function LiveSession({ session, players, initialPlayerId, initialHandsFre
           beepFrame: beep.frame,
           sampleRate: sr,
           fallbackLatencyFrames: audioEngine.latencyFrames(),
-          template: calibration?.template ?? null,
-          strictMatch: settings.strictMatch && !!calibration,
-          features: (s) => bandFeatures(s, sr)
+          judge,
+          onIgnored: (score) => setIgnored((i) => ({ count: (i?.count ?? 0) + 1, last: score }))
         })
       };
     },
     [cancelRep, settings, calibration]
   );
+
+  const finish = useCallback(() => {
+    cancelRep();
+    window.speechSynthesis?.cancel();
+    const L = log.current;
+    onEnd({ ...session, auto: session.auto || autoRef.current, shots: L.shots, falseStarts: L.falseStarts, noShots: L.noShots });
+  }, [cancelRep, onEnd, session]);
+
+  /** Auto mode: speak the result, give a reset window (listening for "stop"), then go again. */
+  const autoCycle = useCallback(
+    async (out: RepOutcome) => {
+      const my = token.current;
+      const alive = () => my === token.current && autoRef.current;
+      setPhase('reset');
+      misses.current = out.kind === 'no-shot' ? misses.current + 1 : 0;
+      if (misses.current >= AUTO_MAX_MISSES) {
+        misses.current = 0;
+        setAuto(false);
+        autoRef.current = false;
+        setPhase('result');
+        setNotice(`Auto mode paused: no shot in ${AUTO_MAX_MISSES} reps in a row.`);
+        await speak('Auto mode paused');
+        return;
+      }
+      await speak(spoken(out));
+      if (!alive()) return;
+      const endAt = Date.now() + (testOverrides().resetMs ?? AUTO_RESET_MS);
+      setResetLeft(Math.ceil((endAt - Date.now()) / 1000));
+      let stopVoice = () => {};
+      const stopped = await new Promise<boolean>((resolve) => {
+        const t = setInterval(() => {
+          const left = endAt - Date.now();
+          setResetLeft(Math.max(0, Math.ceil(left / 1000)));
+          if (left <= 0 || !alive()) {
+            clearInterval(t);
+            resolve(false);
+          }
+        }, 200);
+        if (voiceSupported()) {
+          setHeard('');
+          stopVoice = listenForCommand({
+            keepAlive: true,
+            actOnInterim: true,
+            onTranscript: setHeard,
+            onCommand: (cmd) => {
+              if (cmd.type !== 'end') return;
+              clearInterval(t);
+              resolve(true);
+            }
+          });
+        }
+      });
+      stopVoice();
+      if (stopped) return latest.current.finish();
+      if (my !== token.current) return;
+      if (!autoRef.current) return setPhase('result');
+      void latest.current.startRep();
+    },
+    []
+  );
+
+  const latest = useRef({ startRep, finish, autoCycle });
+  useEffect(() => {
+    latest.current = { startRep, finish, autoCycle };
+  }, [startRep, finish, autoCycle]);
 
   // Feed every detector event to the active rep.
   useEffect(
@@ -142,8 +227,9 @@ export function LiveSession({ session, players, initialPlayerId, initialHandsFre
           L.timeline.unshift({ id: base.id, who: p.name, kind: out.kind, text: 'no shot' });
         }
         setLast(out);
-        setPhase('result');
         rerender();
+        if (autoRef.current) void latest.current.autoCycle(out);
+        else setPhase('result');
       }),
     [playerFor]
   );
@@ -155,20 +241,9 @@ export function LiveSession({ session, players, initialPlayerId, initialHandsFre
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const finish = useCallback(() => {
-    cancelRep();
-    const L = log.current;
-    onEnd({ ...session, shots: L.shots, falseStarts: L.falseStarts, noShots: L.noShots });
-  }, [cancelRep, onEnd, session]);
-
-  const latest = useRef({ startRep, finish });
+  // Manual hands-free: between reps, listen for "start session" / "auto mode" / "stop".
   useEffect(() => {
-    latest.current = { startRep, finish };
-  }, [startRep, finish]);
-
-  // Hands-free: between reps, listen for "start session" / "end session".
-  useEffect(() => {
-    if (!handsFree || phase !== 'result') return;
+    if (auto || !handsFree || phase !== 'result') return;
     setHeard('');
     return listenForCommand({
       keepAlive: true,
@@ -176,13 +251,27 @@ export function LiveSession({ session, players, initialPlayerId, initialHandsFre
       onError: (e) => setHeard(`(voice: ${e})`),
       onCommand: (cmd) => {
         if (cmd.type === 'end') return latest.current.finish();
+        if (cmd.type === 'auto') {
+          setAuto(true);
+          autoRef.current = true;
+          return void latest.current.startRep();
+        }
         const match = cmd.playerName && !isQuick ? findPlayer(cmd.playerName, players) : undefined;
         void latest.current.startRep(match?.id);
       }
     });
-  }, [handsFree, phase, isQuick, players]);
+  }, [auto, handsFree, phase, isQuick, players]);
+
+  const toggleAuto = (on: boolean) => {
+    setNotice('');
+    setAuto(on);
+    autoRef.current = on;
+    misses.current = 0;
+    if (on && phase === 'result') void startRep();
+  };
 
   const L = log.current;
+  const showResult = phase !== 'standby';
 
   return (
     <div className="screen">
@@ -191,17 +280,27 @@ export function LiveSession({ session, players, initialPlayerId, initialHandsFre
           <div className="row">
             <Avatar player={current} size={40} />
             <div>
-              <h2>{current.name}</h2>
+              <h2>
+                {current.name} {auto && <span className="badge" data-testid="auto-badge">AUTO</span>}
+              </h2>
               <span className="muted small">
                 {plural(L.shots.length, 'shot')} · {plural(L.falseStarts.length, 'false start')}
                 {L.noShots ? ` · ${L.noShots} missed` : ''}
               </span>
             </div>
           </div>
-          <button className="btn danger" onClick={finish}>
-            ⏹ End session
-          </button>
+          {!auto && (
+            <button className="btn danger" onClick={finish}>
+              ⏹ End session
+            </button>
+          )}
         </div>
+
+        {auto && (
+          <button className="btn stop-all" onClick={finish} data-testid="auto-stop">
+            ■ STOP <small>(or say “stop” after a rep)</small>
+          </button>
+        )}
 
         <div className={`stage ${phase}`} data-testid="stage">
           {phase === 'standby' && (
@@ -211,12 +310,25 @@ export function LiveSession({ session, players, initialPlayerId, initialHandsFre
               </div>
               <p className="muted">Beep comes at a random moment. React to the sound.</p>
               <LevelMeter level={level} />
-              <button className="btn ghost small" onClick={() => { cancelRep(); setPhase('result'); }}>
-                Cancel rep
-              </button>
+              {ignored && (
+                <p className="muted small" data-testid="ignored">
+                  🔇 Ignored {plural(ignored.count, 'sound')} that didn't match your gun (last: {ignored.last}% match)
+                </p>
+              )}
+              {!auto && (
+                <button
+                  className="btn ghost small"
+                  onClick={() => {
+                    cancelRep();
+                    setPhase('result');
+                  }}
+                >
+                  Cancel rep
+                </button>
+              )}
             </>
           )}
-          {phase === 'result' && last?.kind === 'shot' && (
+          {showResult && last?.kind === 'shot' && (
             <>
               <div className="result-time" data-testid="rep-result-ms" data-ms={last.reactionMs.toFixed(2)}>
                 {Math.round(last.reactionMs)}
@@ -227,10 +339,10 @@ export function LiveSession({ session, players, initialPlayerId, initialHandsFre
                   ? '🎧 Beep and shot both timed by the microphone (latency-free)'
                   : '⚠ The mic didn’t hear the beep (headphones? volume low?), so device latency was estimated'}
               </p>
-              {last.confidence != null && <p className="muted">Sound match: {last.confidence}%</p>}
+              {last.confidence != null && <p className="muted">Matched your gun: {last.confidence}%</p>}
             </>
           )}
-          {phase === 'result' && last?.kind === 'false-start' && (
+          {showResult && last?.kind === 'false-start' && (
             <>
               <div className="result-bad" data-testid="false-start">
                 FALSE START
@@ -242,15 +354,22 @@ export function LiveSession({ session, players, initialPlayerId, initialHandsFre
               </p>
             </>
           )}
-          {phase === 'result' && last?.kind === 'no-shot' && (
+          {showResult && last?.kind === 'no-shot' && (
             <>
               <div className="result-bad" data-testid="no-shot">
                 NO SHOT DETECTED
               </div>
-              <p className="muted">Nothing loud enough within 6 s of the beep. Try higher sensitivity or move the device closer.</p>
+              <p className="muted">Nothing matching your gun within 6 s of the beep. Try higher sensitivity or recalibrate.</p>
             </>
           )}
           {phase === 'result' && !last && <div className="standby idle">Ready</div>}
+          {phase === 'reset' && (
+            <p className="reset" data-testid="reset">
+              Next rep in {resetLeft}s · reset now{voiceSupported() ? ' · say “stop” to end' : ''}
+              {heard && <span className="transcript small"> “{heard}”</span>}
+            </p>
+          )}
+          {notice && <p className="warn">{notice}</p>}
           {error && <p className="error">{error}</p>}
         </div>
 
@@ -262,15 +381,19 @@ export function LiveSession({ session, players, initialPlayerId, initialHandsFre
           </div>
         )}
 
-        {voiceSupported() && (
-          <div className="voice-row">
+        <div className="voice-row">
+          <label className="check">
+            <input type="checkbox" checked={auto} onChange={(e) => toggleAuto(e.target.checked)} data-testid="auto-toggle" />
+            Auto mode: back-to-back reps, hands-free, until you stop
+          </label>
+          {!auto && voiceSupported() && (
             <label className="check">
               <input type="checkbox" checked={handsFree} onChange={(e) => setHandsFree(e.target.checked)} />
-              Hands-free: between reps say “start session” or “end session”
+              Hands-free: between reps say “start session”, “auto mode” or “stop”
             </label>
-            {handsFree && phase === 'result' && <span className="transcript small">{heard ? `“${heard}”` : '🎤 listening…'}</span>}
-          </div>
-        )}
+          )}
+          {!auto && handsFree && phase === 'result' && <span className="transcript small">{heard ? `“${heard}”` : '🎤 listening…'}</span>}
+        </div>
 
         {!isQuick && players.length > 1 && (
           <section>

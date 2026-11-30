@@ -16,9 +16,9 @@ export default function App() {
   const [screen, setScreen] = useState<Screen>('splash');
   const [players, setPlayers] = useState<Player[]>([]);
   const [calibration, setCalibration] = useState<CalibrationProfile | null>(() => storage.loadCalibration());
-  const [settings, setSettings] = useState<SessionSettings>({ sensitivity: 'medium', strictMatch: false });
+  const [settings, setSettings] = useState<SessionSettings>(() => ({ sensitivity: 'medium', matching: storage.loadCalibration() ? 'normal' : 'off' }));
   const [session, setSession] = useState<Session | null>(null);
-  const [live, setLive] = useState<{ playerId: string; handsFree: boolean } | null>(null);
+  const [live, setLive] = useState<{ playerId: string; handsFree: boolean; auto: boolean } | null>(null);
   const [history, setHistory] = useState<Session[]>([]);
   const [notice, setNotice] = useState('');
 
@@ -40,7 +40,7 @@ export default function App() {
     setScreen('calibration');
   };
 
-  const startSession = (mode: 'profiled' | 'quick', player: Player | null, viaVoice: boolean) => {
+  const startSession = (mode: 'profiled' | 'quick', player: Player | null, viaVoice: boolean, auto: boolean) => {
     setSession({
       id: uid('session'),
       mode,
@@ -50,9 +50,10 @@ export default function App() {
       shots: [],
       falseStarts: [],
       noShots: 0,
+      auto,
       settings: { ...settings, calibrated: !!calibration, minDelayS: MIN_DELAY_S, maxDelayS: MAX_DELAY_S }
     });
-    setLive({ playerId: player?.id ?? QUICK_PLAYER.id, handsFree: viaVoice });
+    setLive({ playerId: player?.id ?? QUICK_PLAYER.id, handsFree: viaVoice, auto });
     setScreen('live');
   };
 
@@ -87,10 +88,11 @@ export default function App() {
       {screen === 'calibration' && (
         <GunSoundCalibration
           calibration={calibration}
+          settings={settings}
           onDone={(c) => {
             setCalibration(c);
             storage.saveCalibration(c);
-            if (!c) setSettings((s) => ({ ...s, strictMatch: false }));
+            setSettings((s) => ({ ...s, matching: c ? 'normal' : 'off' }));
             setScreen('control');
           }}
           onBack={() => setScreen('profiles')}
@@ -116,6 +118,7 @@ export default function App() {
           players={players}
           initialPlayerId={live.playerId}
           initialHandsFree={live.handsFree}
+          initialAuto={live.auto}
           calibration={calibration}
           settings={settings}
           onEnd={endSession}
