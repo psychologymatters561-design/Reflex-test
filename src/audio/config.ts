@@ -15,23 +15,29 @@ export const AUTO_RESET_MS = 5000;
 /** Auto mode stops itself after this many reps in a row with no shot (you walked away). */
 export const AUTO_MAX_MISSES = 3;
 
+/**
+ * Trigger presets. With gun matching on, the trigger can be very sensitive (down to ~18 dB
+ * below the quietest calibration shot at medium), because recognition rejects everything that
+ * isn't your shot. That margin covers shooting from several metres further away than you
+ * calibrated. With matching off, every trigger counts, so it stays stricter.
+ */
 const PRESETS: Record<Sensitivity, { ratio: number; absScale: number; defaultAbs: number }> = {
-  low: { ratio: 14, absScale: 0.45, defaultAbs: 0.1 },
-  medium: { ratio: 10, absScale: 0.3, defaultAbs: 0.05 },
-  high: { ratio: 7, absScale: 0.18, defaultAbs: 0.02 }
+  low: { ratio: 8, absScale: 0.25, defaultAbs: 0.08 },
+  medium: { ratio: 6, absScale: 0.12, defaultAbs: 0.03 },
+  high: { ratio: 4, absScale: 0.06, defaultAbs: 0.012 }
 };
 
 /** Extra score a sound needs on top of the calibrated threshold. */
-export const MATCH_STRICTNESS: Record<Exclude<Matching, 'off'>, number> = { normal: 0, strict: 7 };
+export const MATCH_STRICTNESS: Record<Exclude<Matching, 'off'>, number> = { normal: 0, strict: 8 };
 
-/** Settings while recording calibration sounds: catch everything, but one event per shot. */
-export const CALIBRATION_CONFIG: DetectorConfig = { ratio: 7, absMin: 0.005, refractoryMs: 250 };
-export const CALIBRATION_OTHERS_CONFIG: DetectorConfig = { ratio: 7, absMin: 0.005, refractoryMs: 50 };
+/** Settings while recording calibration sounds: catch even quiet sounds from across the room. */
+export const CALIBRATION_SHOTS_CONFIG: DetectorConfig = { ratio: 5, absMin: 0.003, refractoryMs: 250 };
+export const CALIBRATION_OTHERS_CONFIG: DetectorConfig = { ratio: 5, absMin: 0.003, refractoryMs: 50 };
 
-export function detectorConfigFor(sens: Sensitivity, calib: CalibrationProfile | null): DetectorConfig {
+export function detectorConfigFor(sens: Sensitivity, calib: CalibrationProfile | null, matching: Matching): DetectorConfig {
   const p = PRESETS[sens];
-  const absMin = calib ? Math.min(0.5, Math.max(0.003, calib.minPeak * p.absScale)) : p.defaultAbs;
-  return { ratio: p.ratio, absMin, refractoryMs: 50 };
+  if (calib && matching !== 'off') return { ratio: p.ratio, absMin: Math.min(0.5, Math.max(0.002, calib.minPeak * p.absScale)), refractoryMs: 50 };
+  return { ratio: p.ratio + 4, absMin: calib ? Math.max(0.003, calib.minPeak * p.absScale * 2) : p.defaultAbs, refractoryMs: 50 };
 }
 
 interface TestOverrides {

@@ -197,3 +197,13 @@ input[type='text']:focus { outline: none; border-color: var(--primary); box-shad
 .tests li { display: flex; justify-content: space-between; gap: 10px; padding: 8px 12px; background: var(--card); border-radius: 8px; }
 .tests li.ok b { color: #7fe3a0; }
 .tests li.no b { color: var(--muted); }
+
+/* v3: gun setup, teaching */
+.center-row { justify-content: center; }
+.field { display: flex; flex-direction: column; gap: 6px; margin: 1rem 0; color: var(--muted); font-size: 0.9rem; }
+.checks { list-style: none; display: grid; gap: 6px; margin: 1rem 0; }
+.checks li { padding: 8px 12px; background: var(--card); border-radius: 8px; }
+.checks li.ok { color: #7fe3a0; }
+.instruction { font-size: 1.1rem; margin: 0.5rem 0; }
+.gun-card { background: rgba(26, 115, 232, 0.1); border: 1px solid rgba(26, 115, 232, 0.4); border-radius: 12px; padding: 4px 16px 16px; margin-top: 1.25rem; }
+.teach { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: center; padding: 10px; border-radius: 12px; background: rgba(108, 78, 224, 0.15); border: 1px solid rgba(108, 78, 224, 0.4); }

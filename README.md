@@ -49,21 +49,45 @@ If the mic can't hear the beep (headphones, volume too low), the app falls back 
 
 **Physics you can't avoid:** sound travels about 2.9 ms per metre. The beep travels from the device to your ear, and the shot travels back from the gun to the device. Every metre of distance therefore adds about 5.8 ms to the measured time. Commercial shot timers have the same bias. Keep the device at the same distance every time so your results stay comparable.
 
-## Recognising *your* gun (not cocking, handling or music)
+## Recognising *your* gun
 
-Calibration has two steps, recorded where the device will sit during sessions:
+Tap **🎯 Gun sound setup** on the home screen (or **Recalibrate** on the start screen or during a session). Keep the phone where it will sit during practice.
 
-1. **What is NOT a shot** (12 s): cock or rack the gun, handle it, talk, play your usual music. Don't fire.
-2. **Your shots**: fire 5 shots. Cocking between shots is fine. The app keeps the loudest sound, plus every sound that resembles it, and drops anything that sounds like step 1.
+0. **Setup check.** It shows the mic in use, and warns if Android left noise suppression or echo cancellation on, or if a Bluetooth headset mic is active. A **test beep** confirms the mic hears the speaker, which is what makes timing latency-free.
+1. **Background** (8 s): talk and play your usual music.
+2. **Cocking** ×3.
+3. **Magazine** ×3.
+4. **Shots** ×5, **from where you'll actually shoot** (e.g. 5 ft away). Cocking between shots is fine.
 
-Every sound becomes three features: its **spectral shape** (1/3-octave bands, averaged over 4 windows), its **80 ms loudness envelope** (one sharp burst vs the click-clack of cocking vs sustained music), and its **level**. A sound counts as a shot only if:
+Each sound becomes two loudness-independent features:
+- its **spectral shape** (1/3-octave bands over the first ~32 ms)
+- its **loudness envelope** over the first 40 ms in 2 ms steps
 
-- it scores at least the threshold against your recorded shots, **and**
-- it scores higher against your shots than against your recorded non-shots.
+Both mostly capture the direct sound from the gun, not room echo, so a shot from 5 ft matches a shot from 1 ft. Loudness is never used for matching.
 
-The threshold is set automatically, halfway between "how alike your shots are" and "how close your non-shots come". The app reports the separation as Excellent, Good or Weak. The **Test it** panel then shows a live verdict for every sound you make. **Match my gun: strict** raises the bar.
+Every sound is **labelled by the class it's closest to**: 💥 shot, 🔫 cocking, 📥 magazine, 🎵 other, or ❔ unknown. To count as a shot it must:
+- beat every non-shot class by a margin, **and**
+- clear a floor learned from how shot-like your non-shots get.
 
-The same check applies during the random wait. Cocking or music before the beep is ignored; only a real shot is a false start.
+On simulated sounds:
+
+| comparison | similarity |
+| --- | --- |
+| shot vs shot | 86–90 |
+| shot vs the same shot from 5 ft | 77–79 |
+| shot vs magazine | 36–50 |
+| shot vs drum hit | 46–47 |
+| shot vs cocking | 32–34 |
+
+**It learns from mistakes:**
+- After a **"no shot"** when you did fire, tap **💥 Yes, that was my shot**. It learns that sound and records the rep's time.
+- After a wrong shot or false start, tap what it really was (🔫 / 📥 / 🎵). It learns that, and the rep is discarded.
+
+Corrections are saved to the gun. You can keep **several guns**, and the start screen lets you choose between them.
+
+During the random wait, cocking, the magazine and music are ignored and shown as "Heard 🔫 cocking (ignored)". Only a real shot counts as a false start.
+
+The trigger level follows calibration: at medium it is ~18 dB below your quietest calibration shot. That covers firing from several metres further away. If shots from far away are still missed, raise **Sensitivity**.
 
 ## Auto mode
 
@@ -103,5 +127,5 @@ The same check applies during the random wait. Cocking or music before the beep 
 - **iOS** may play audio more quietly while the mic is open. Turn the volume up and check that results show 🎧 mic, not ⚠ est.
 - **Voice commands** use the browser's speech service. In Chrome that audio goes to Google's servers. Firefox has no support. Chrome, Edge and Safari work.
 - **Other shooters next to you:** another gun of the same model sounds like yours. Calibrate at your usual distance; level is part of the match, so a gun further away scores lower. Use strict matching if needed.
-- **Real-world recognition** has been verified on simulated gun, cocking and drum sounds, not on recordings of your actual gun. That's what the **Test it** panel is for: check that your gun shows ✅ and everything else ❌ before you rely on it.
+- **Real-world recognition** has been verified on simulated gun, cocking, magazine, room-reverb and drum sounds, not on recordings of your actual gun. Use the **Test it** panel to check that your gun shows ✅ SHOT and everything else gets its own label. Use the teach buttons to fix any mistakes.
 - **Shots very close to the beep:** if the beep is much louder at the mic than the shot, a shot fired during the beep's first ~80 ms can be masked. Anything that fast is a false start anyway.

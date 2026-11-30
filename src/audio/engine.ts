@@ -5,6 +5,18 @@ import { BEEP_HZ, BEEP_MS } from './config';
 
 export type EngineEvent = DetectorEvent | TickEvent;
 
+/** Browsers report processing flags as booleans (newer ones may use strings); null = unknown. */
+const flag = (v: unknown): boolean | null => (v == null ? null : typeof v === 'boolean' ? v : v !== 'none' && v !== 'false');
+
+export interface MicInfo {
+  label: string;
+  echoCancellation: boolean | null;
+  noiseSuppression: boolean | null;
+  autoGainControl: boolean | null;
+  sampleRate: number;
+  bluetooth: boolean;
+}
+
 export interface ScheduledBeep {
   /** AudioContext frame at which the beep leaves the audio graph. */
   frame: number;
@@ -73,6 +85,44 @@ class AudioEngine {
     this.stream = stream;
     this.source = source;
     this.node = node;
+    // Android suspends audio when the screen locks or the app is switched; resume on return.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && ctx.state !== 'running') void ctx.resume();
+    });
+  }
+
+  /** What the browser actually gave us. Phones sometimes keep processing on despite our request. */
+  micInfo(): MicInfo | null {
+    const track = this.stream?.getAudioTracks()[0];
+    if (!track) return null;
+    const s = track.getSettings() as MediaTrackSettings & { latency?: number };
+    return {
+      label: track.label || 'Default microphone',
+      echoCancellation: flag(s.echoCancellation),
+      noiseSuppression: flag(s.noiseSuppression),
+      autoGainControl: flag(s.autoGainControl),
+      sampleRate: s.sampleRate ?? this.sampleRate,
+      bluetooth: /bluetooth|headset|hands-?free|buds|airpods|\bbt\b/i.test(track.label)
+    };
+  }
+
+  /** Plays a beep and checks the microphone hears it. Proves timing will be latency-free. */
+  testBeep(): Promise<{ heard: boolean; delayMs: number | null }> {
+    const beep = this.scheduleBeep(0.3);
+    const sr = this.sampleRate;
+    return new Promise((resolve) => {
+      const off = this.on((ev) => {
+        if (ev.type === 'tone' && ev.frame >= beep.frame) {
+          off();
+          clearTimeout(t);
+          resolve({ heard: true, delayMs: ((ev.frame - beep.frame) / sr) * 1000 });
+        }
+      });
+      const t = setTimeout(() => {
+        off();
+        resolve({ heard: false, delayMs: null });
+      }, 1500);
+    });
   }
 
   on(fn: (e: EngineEvent) => void): () => void {

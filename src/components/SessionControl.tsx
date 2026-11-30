@@ -2,16 +2,18 @@ import { useEffect, useRef, useState } from 'react';
 import { audioEngine, micErrorMessage } from '../audio/engine';
 import { findPlayer, listenForCommand, voiceSupported } from '../services/voice';
 import { primeSpeech } from '../services/speech';
-import type { CalibrationProfile, Matching, Player, Sensitivity, SessionSettings } from '../types';
+import type { GunProfile, Matching, Player, Sensitivity, SessionSettings } from '../types';
 import { Avatar } from './common';
 
 interface SessionControlProps {
   players: Player[];
-  calibration: CalibrationProfile | null;
+  guns: GunProfile[];
+  activeGunId: string | null;
+  onSelectGun: (id: string) => void;
   settings: SessionSettings;
   onSettings: (s: SessionSettings) => void;
   onStart: (mode: 'profiled' | 'quick', player: Player | null, viaVoice: boolean, auto: boolean) => void;
-  onCalibrate: () => void;
+  onCalibrate: (target: 'active' | 'new') => void;
   onEditPlayers: () => void;
   onBack: () => void;
 }
@@ -24,7 +26,9 @@ const MATCHINGS: Array<[Matching, string]> = [
 ];
 
 export function SessionControl(props: SessionControlProps) {
-  const { players, calibration, settings, onSettings, onStart } = props;
+  const { players, guns, activeGunId, settings, onSettings, onStart } = props;
+  const activeGun = guns.find((g) => g.id === activeGunId) ?? null;
+  const calibration = activeGun?.profile ?? null;
   const [mode, setMode] = useState<'profiled' | 'quick'>(players.length ? 'profiled' : 'quick');
   const [selectedId, setSelectedId] = useState(players[0]?.id ?? '');
   const [listening, setListening] = useState(false);
@@ -111,6 +115,38 @@ export function SessionControl(props: SessionControlProps) {
           </section>
         )}
 
+        <section className="gun-card" data-testid="gun-card">
+          <h3>Gun</h3>
+          {guns.length > 1 && (
+            <div className="chips">
+              {guns.map((g) => (
+                <button key={g.id} className={`chip ${g.id === activeGunId ? 'active' : ''}`} onClick={() => props.onSelectGun(g.id)}>
+                  🔫 {g.name}
+                </button>
+              ))}
+            </div>
+          )}
+          {calibration && activeGun ? (
+            <p className="muted small">
+              <b>{activeGun.name}</b>: learned {calibration.model.classes.shot.length} shots, {calibration.model.classes.cock.length} cocking,{' '}
+              {calibration.model.classes.magazine.length} magazine and {calibration.model.classes.other.length} background sounds. Recognition:{' '}
+              <b>{calibration.model.quality}</b>.
+            </p>
+          ) : (
+            <p className="warn">No gun set up: every sharp sound counts as a shot, including cocking and the magazine.</p>
+          )}
+          <div className="row wrap">
+            <button className="btn primary small" onClick={() => props.onCalibrate('active')} data-testid="recalibrate">
+              🎯 {calibration ? 'Recalibrate this gun' : 'Set up gun sound'}
+            </button>
+            {calibration && (
+              <button className="btn ghost small" onClick={() => props.onCalibrate('new')}>
+                ➕ Add another gun
+              </button>
+            )}
+          </div>
+        </section>
+
         <section>
           <h3>Detection</h3>
           <div className="row wrap">
@@ -139,12 +175,8 @@ export function SessionControl(props: SessionControlProps) {
             </div>
           </div>
           <p className="muted small">
-            {calibration
-              ? `Learned ${calibration.model.shots.length} shots and ${calibration.model.others.length} other sounds (recognition: ${calibration.model.quality}). Cocking, handling and music are ignored. `
-              : 'Not calibrated: every sharp sound counts as a shot, including cocking. Calibrate so only your gunshot counts. '}
-            <button className="link" onClick={props.onCalibrate}>
-              {calibration ? 'Recalibrate' : 'Calibrate now'}
-            </button>
+            Sensitivity sets how quiet a sound may be (raise it if shots from far away are missed). Match my gun: strict ignores
+            more borderline sounds.
           </p>
         </section>
 

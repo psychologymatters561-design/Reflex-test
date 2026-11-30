@@ -1,6 +1,7 @@
 import { toDb, TONAL_CAPTURE_SHARE, type DetectorEvent, type TransientEvent } from './dsp';
 import { BEEP_SEARCH_MS, BLIND_MS, SHOT_TIMEOUT_MS } from './config';
 import type { RepOutcome, TimingSource } from '../types';
+import type { SoundClass, SoundFeatures } from './features';
 
 export interface TickEvent {
   type: 'tick';
@@ -9,8 +10,21 @@ export interface TickEvent {
   level: number;
 }
 
+export interface Judgement {
+  isShot: boolean;
+  score: number;
+  label: SoundClass | 'unknown';
+  features: SoundFeatures;
+}
+
 /** Decides whether a captured sound is the user's shot. null = every sharp sound counts. */
-export type Judge = (snippet: Float32Array) => { isShot: boolean; score: number };
+export type Judge = (snippet: Float32Array) => Judgement;
+
+/** Every sound judged during a rep, kept so the user can correct a wrong verdict afterwards. */
+export interface HeardSound {
+  frame: number;
+  judgement: Judgement;
+}
 
 export interface RepParams {
   /** Frame when this rep started; older events are ignored. */
@@ -21,8 +35,8 @@ export interface RepParams {
   /** Output + input latency estimate, used only if the mic never hears the beep. */
   fallbackLatencyFrames: number;
   judge: Judge | null;
-  /** Called for every sound that was heard but judged not to be a shot. */
-  onIgnored?: (score: number) => void;
+  /** Called for every sound that was judged (shot or not). */
+  onHeard?: (j: Judgement) => void;
 }
 
 /**
@@ -34,6 +48,7 @@ export interface RepParams {
  */
 export class RepTracker {
   ignored = 0;
+  readonly heard: HeardSound[] = [];
   private readonly p: RepParams;
   private ref: number | null = null;
   private timing: TimingSource = 'estimated';
@@ -56,11 +71,39 @@ export class RepTracker {
   private judge(ev: TransientEvent): { isShot: boolean; score: number | null } {
     if (!this.p.judge) return { isShot: true, score: null };
     const v = this.p.judge(ev.snippet);
-    if (!v.isShot) {
-      this.ignored++;
-      this.p.onIgnored?.(v.score);
-    }
+    this.heard.push({ frame: ev.frame, judgement: v });
+    if (!v.isShot) this.ignored++;
+    this.p.onHeard?.(v);
     return v;
+  }
+
+  /** Beep onset frame used as time zero (null until known). */
+  get reference(): number | null {
+    return this.ref;
+  }
+
+  get timingSource(): TimingSource {
+    return this.timing;
+  }
+
+  /** ms from the beep to a frame (needs the reference). */
+  sinceBeepMs(frame: number): number | null {
+    return this.ref === null ? null : this.ms(frame - this.ref);
+  }
+
+  /**
+   * After a "no shot": the sound most likely to have been the missed shot (the most shot-like
+   * sound heard at least BLIND_MS after the beep), with its reaction time.
+   */
+  likelyMissedShot(): { sound: HeardSound; reactionMs: number } | null {
+    if (this.ref === null) return null;
+    let best: { sound: HeardSound; reactionMs: number } | null = null;
+    for (const h of this.heard) {
+      const dt = this.ms(h.frame - this.ref);
+      if (dt < BLIND_MS || dt > SHOT_TIMEOUT_MS) continue;
+      if (!best || h.judgement.score > best.sound.judgement.score) best = { sound: h, reactionMs: dt };
+    }
+    return best;
   }
 
   handle(ev: DetectorEvent | TickEvent): RepOutcome | null {

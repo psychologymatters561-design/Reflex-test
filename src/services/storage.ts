@@ -1,10 +1,10 @@
-import type { CalibrationProfile, Player, Session } from '../types';
+import type { GunProfile, Player, Session } from '../types';
 
 const DB_NAME = 'ReflexTestDB';
 const DB_VERSION = 1;
 const SESSIONS = 'sessions';
 const PLAYERS = 'players';
-const CALIBRATION_KEY = 'reflex.calibration.v2';
+const GUNS_KEY = 'reflex.guns.v3';
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
@@ -48,17 +48,21 @@ export const storage = {
       players.forEach((p) => st.put(p));
     }).then(() => undefined),
 
-  loadCalibration(): CalibrationProfile | null {
+  loadGuns(): { guns: GunProfile[]; activeId: string | null } {
     try {
-      const raw = localStorage.getItem(CALIBRATION_KEY);
-      const c = raw ? (JSON.parse(raw) as CalibrationProfile) : null;
-      return c?.version === 2 ? c : null;
+      const raw = localStorage.getItem(GUNS_KEY);
+      const d = raw ? (JSON.parse(raw) as { guns: GunProfile[]; activeId: string | null }) : null;
+      const guns = (d?.guns ?? []).filter((g) => g.profile?.version === 3);
+      return { guns, activeId: guns.some((g) => g.id === d?.activeId) ? d!.activeId : (guns[0]?.id ?? null) };
     } catch {
-      return null;
+      return { guns: [], activeId: null };
     }
   },
-  saveCalibration(c: CalibrationProfile | null): void {
-    if (c) localStorage.setItem(CALIBRATION_KEY, JSON.stringify(c));
-    else localStorage.removeItem(CALIBRATION_KEY);
+  saveGuns(guns: GunProfile[], activeId: string | null): void {
+    try {
+      localStorage.setItem(GUNS_KEY, JSON.stringify({ guns, activeId }));
+    } catch {
+      /* storage full or blocked: keep working in memory */
+    }
   }
 };

@@ -1,26 +1,24 @@
 import { toDb } from './dsp';
-import { buildModel, pickShots, type SoundFeatures } from './features';
+import { buildModel, pickShots, type SoundClass, type SoundFeatures } from './features';
 import type { CalibrationProfile } from '../types';
 
 export interface CalibrationResult {
   profile: CalibrationProfile;
-  /** Sounds heard during the shooting step that were treated as handling/cocking, not shots. */
+  /** Sounds heard during the shooting step that were not treated as shots. */
   discarded: number;
 }
 
-export function summarizeCalibration(
-  heardWhileShooting: SoundFeatures[],
-  others: SoundFeatures[],
-  floor: number
-): CalibrationResult | null {
-  const shots = pickShots(heardWhileShooting, others);
+/** `heard.shot` = everything heard during the shooting step; the real shots are picked out. */
+export function summarizeCalibration(heard: Record<SoundClass, SoundFeatures[]>, floor: number): CalibrationResult | null {
+  const negatives = [...heard.cock, ...heard.magazine, ...heard.other];
+  const shots = pickShots(heard.shot, negatives);
   if (shots.length === 0) return null;
   const peaks = shots.map((s) => s.peakDb);
   return {
-    discarded: heardWhileShooting.length - shots.length,
+    discarded: heard.shot.length - shots.length,
     profile: {
-      version: 2,
-      model: buildModel(shots, others),
+      version: 3,
+      model: buildModel({ ...heard, shot: shots }),
       minPeak: 10 ** (Math.min(...peaks) / 20),
       meanPeakDbfs: peaks.reduce((a, b) => a + b, 0) / peaks.length,
       floorDbfs: toDb(floor),

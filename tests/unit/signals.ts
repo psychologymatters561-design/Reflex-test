@@ -147,3 +147,32 @@ export function featuresOf(add: (s: Float32Array) => void, seed = 3): SoundFeatu
   if (!ev || ev.type !== 'transient') throw new Error('no transient');
   return extractFeatures(ev.snippet, FS);
 }
+
+/** A shot heard from ~5 ft: much quieter, plus a diffuse room-reverb tail. */
+export function addFarShot(sig: Float32Array, atSec: number, amp = 0.08, seed = 7, decayMs = 12): number {
+  const start = addShot(sig, atSec, amp, decayMs, seed);
+  const r = rng(seed + 1000);
+  const lag = Math.round(0.003 * FS);
+  for (let i = 0; i < FS * 0.3 && start + lag + i < sig.length; i++) sig[start + lag + i] += amp * 0.2 * Math.exp(-i / (0.06 * FS)) * (2 * r() - 1);
+  return start;
+}
+
+/** Magazine insertion: a dull thud followed ~40 ms later by a latch click. */
+export function addMagazine(sig: Float32Array, atSec: number, amp = 0.2, seed = 71): number {
+  const r = rng(seed);
+  const start = Math.round(atSec * FS);
+  let y = 0;
+  const k = 1 - Math.exp((-2 * Math.PI * 600) / FS);
+  for (let i = 0; i < FS * 0.05 && start + i < sig.length; i++) {
+    y += ((2 * r() - 1) * 8 - y) * k;
+    sig[start + i] += amp * Math.exp(-i / (0.008 * FS)) * y;
+  }
+  const click = start + Math.round(0.04 * FS);
+  let prev = 0;
+  for (let i = 0; i < FS * 0.01 && click + i < sig.length; i++) {
+    const n = 2 * r() - 1;
+    sig[click + i] += amp * 0.7 * Math.exp(-i / (0.0008 * FS)) * (n - prev);
+    prev = n;
+  }
+  return start;
+}
