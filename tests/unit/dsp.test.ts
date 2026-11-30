@@ -1,17 +1,23 @@
 import { describe, expect, it } from 'vitest';
-import { bandFeatures, similarity, SNIPPET_LEN } from '../../src/audio/dsp';
-import { addBeep, addShot, addThump, detect, FS, noise } from './signals';
+import { SNIPPET_LEN, SNIPPET_PRE } from '../../src/audio/dsp';
+import { addBeep, addCocking, addShot, detect, FS, noise } from './signals';
 
-const MEDIUM = { ratio: 10, absMin: 0.05, refractoryMs: 100 };
+const MEDIUM = { ratio: 10, absMin: 0.05, refractoryMs: 50 };
 
 describe('ShotDetector', () => {
-  it('finds a shot onset to within 0.5 ms', () => {
+  it('finds a shot onset to within 0.5 ms and hands over ~85 ms of audio', () => {
     const sig = noise(1.5, 0.001);
     const truth = addShot(sig, 0.7314);
     const ev = detect(sig, MEDIUM).filter((e) => e.type === 'transient');
     expect(ev).toHaveLength(1);
     expect(Math.abs(ev[0].frame - truth)).toBeLessThanOrEqual(FS * 0.0005);
-    expect(ev[0].type === 'transient' && ev[0].tonalRatio).toBeLessThan(0.2);
+    if (ev[0].type !== 'transient') return;
+    expect(ev[0].tonalRatio).toBeLessThan(0.2);
+    expect(ev[0].snippet).toHaveLength(SNIPPET_LEN);
+    // the snippet is aligned: silence before the onset, the shot right after it
+    const before = Math.max(...Array.from(ev[0].snippet.subarray(0, SNIPPET_PRE - 8), Math.abs));
+    const after = Math.max(...Array.from(ev[0].snippet.subarray(SNIPPET_PRE, SNIPPET_PRE + 64), Math.abs));
+    expect(after).toBeGreaterThan(20 * before);
   });
 
   it('recognises the beep as a tone with ≤2 ms onset error, and its onset transient as tonal', () => {
@@ -36,29 +42,18 @@ describe('ShotDetector', () => {
     expect(ev.filter((e) => e.type === 'transient')).toHaveLength(0);
   });
 
-  it('ignores echoes inside the refractory window', () => {
+  it('does not re-trigger on a decaying tail or an echo inside 50 ms', () => {
     const sig = noise(1, 0.001);
-    addShot(sig, 0.3);
-    addShot(sig, 0.35, 0.3, 8, 11); // echo 50 ms later
+    addShot(sig, 0.3, 0.8, 40);
+    addShot(sig, 0.33, 0.3, 8, 11);
     expect(detect(sig, MEDIUM).filter((e) => e.type === 'transient')).toHaveLength(1);
   });
-});
 
-describe('fingerprint', () => {
-  const snippetOf = (add: (s: Float32Array) => void) => {
-    const sig = noise(0.5, 0.0005, 3);
-    add(sig);
-    const ev = detect(sig, { ratio: 7, absMin: 0.005 }).find((e) => e.type === 'transient');
-    if (!ev || ev.type !== 'transient') throw new Error('no transient');
-    expect(ev.snippet).toHaveLength(SNIPPET_LEN);
-    return bandFeatures(ev.snippet, FS);
-  };
-
-  it('scores two shots of the same kind as similar and a thump as different', () => {
-    const a = snippetOf((s) => addShot(s, 0.35, 0.6, 8, 1));
-    const b = snippetOf((s) => addShot(s, 0.35, 0.4, 8, 2));
-    const thump = snippetOf((s) => addThump(s, 0.35));
-    expect(similarity(a, b)).toBeGreaterThan(0.85);
-    expect(similarity(a, thump)).toBeLessThan(similarity(a, b) - 0.5);
+  it('catches a shot 150 ms after a cocking click (separate onsets)', () => {
+    const sig = noise(1, 0.001);
+    addCocking(sig, 0.3, 0.2);
+    const shot = addShot(sig, 0.45);
+    const ev = detect(sig, MEDIUM).filter((e) => e.type === 'transient');
+    expect(ev.some((e) => Math.abs(e.frame - shot) <= FS * 0.0005)).toBe(true);
   });
 });

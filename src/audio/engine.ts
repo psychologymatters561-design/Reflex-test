@@ -24,6 +24,11 @@ class AudioEngine {
   private starting: Promise<void> | null = null;
   private readonly listeners = new Set<(e: EngineEvent) => void>();
 
+  /** True once the mic and detector are running. */
+  get running(): boolean {
+    return this.node !== null;
+  }
+
   get sampleRate(): number {
     return this.ctx?.sampleRate ?? 48000;
   }

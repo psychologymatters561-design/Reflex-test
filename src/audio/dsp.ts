@@ -47,23 +47,24 @@ export class Biquad {
 }
 
 export interface DetectorConfig {
-  /** Trigger when |x| exceeds ratio × running noise floor ... */
+  /** Trigger when the level exceeds ratio × running noise floor ... */
   ratio: number;
   /** ... and also exceeds this absolute level (linear, 1.0 = full scale). */
   absMin: number;
-  /** Ignore new onsets for this long after one (echo / reverb rejection). */
+  /** Minimum gap between two onsets. */
   refractoryMs: number;
 }
 
-/** A sharp rise in level: candidate shot (or the beep's own onset). */
+/** A sudden jump in level: a candidate shot (or the beep's own onset). */
 export interface TransientEvent {
   type: 'transient';
   frame: number;
+  /** Peak |x| during the first ~21 ms after the onset. */
   peak: number;
   floor: number;
-  /** Share of energy inside the beep band. ~1 = the beep, ~0 = broadband (a shot). */
+  /** Share of attack energy inside the beep band. ~1 = the beep, ~0 = broadband (a shot). */
   tonalRatio: number;
-  /** High-passed audio starting at the onset, for fingerprinting. */
+  /** High-passed audio: SNIPPET_PRE samples before the onset, the rest after (≈85 ms total). */
   snippet: Float32Array;
 }
 
@@ -76,16 +77,21 @@ export interface ToneEvent {
 
 export type DetectorEvent = TransientEvent | ToneEvent;
 
-export const SNIPPET_LEN = 1024;
+export const SNIPPET_LEN = 4096;
+export const SNIPPET_PRE = 128;
+const ATTACK_LEN = 1024;
+const RING = 8192; // power of two, > SNIPPET_LEN
 const HIGHPASS_HZ = 250;
 const TONE_Q = 8;
 const TONE_RATIO = 6;
 const TONE_MIN_LEVEL = 0.001;
 const TONE_MIN_MS = 15;
+/** An onset must jump this many times above the level of the last ~15 ms. */
+const RISE = 4;
 /** A sustained run must keep > 50% of its energy in the beep band to count as the beep. */
 const TONAL_SHARE = 0.5;
 /**
- * A 21 ms transient capture is "the beep" only if ≥ 80% of its energy is in the beep band.
+ * A transient is "the beep" only if ≥ 80% of its attack energy is in the beep band.
  * Speaker distortion (harmonics) stays under this; a shot on top of the beep pushes it over.
  */
 export const TONAL_CAPTURE_SHARE = 0.8;
@@ -97,25 +103,23 @@ export class ShotDetector {
   /** Peak |x| since the host last read and reset it (level meter). */
   recentPeak = 0;
 
-  private cfg: DetectorConfig = { ratio: 10, absMin: 0.05, refractoryMs: 100 };
+  private cfg: DetectorConfig = { ratio: 10, absMin: 0.05, refractoryMs: 50 };
   private readonly hp: Biquad;
   private readonly bp: Biquad;
   private readonly kSlow: number;
   private readonly kEnv: number;
   private readonly kWarm: number;
+  private readonly kRecent: number;
   private readonly warmFrames: number;
   private readonly toneMinFrames: number;
   private warm = 0;
 
-  private capturing = false;
-  private onset = 0;
-  private idx = 0;
-  private peak = 0;
-  private eH = 0;
-  private eB = 0;
-  private onsetFloor = 0;
-  private snippet = new Float32Array(SNIPPET_LEN);
+  private readonly ringH = new Float32Array(RING);
+  private readonly ringB = new Float32Array(RING);
+  private recent = 0;
   private refractoryUntil = -Infinity;
+  private pending: Array<{ onset: number; floor: number; checked: boolean }> = [];
+  private readonly earlyFrames: number;
 
   private bandFloor = 1e-5;
   private env = 0;
@@ -133,12 +137,46 @@ export class ShotDetector {
     this.kSlow = 1 - Math.exp(-1 / (0.3 * sampleRate));
     this.kEnv = 1 - Math.exp(-1 / (0.002 * sampleRate));
     this.kWarm = 1 - Math.exp(-1 / (0.02 * sampleRate));
+    this.kRecent = 1 - Math.exp(-1 / (0.015 * sampleRate));
     this.warmFrames = Math.round(0.25 * sampleRate);
     this.toneMinFrames = Math.round((TONE_MIN_MS / 1000) * sampleRate);
+    this.earlyFrames = Math.round(0.005 * sampleRate);
+  }
+
+  /** Tonal share of the first `len` samples after an onset (read back from the rings). */
+  private tonalShare(onset: number, len: number): number {
+    let eH = 0;
+    let eB = 0;
+    for (let k = 0; k < len; k++) {
+      const idx = (onset + k) & (RING - 1);
+      eH += this.ringH[idx] * this.ringH[idx];
+      eB += this.ringB[idx] * this.ringB[idx];
+    }
+    return eB / Math.max(eH, 1e-20);
   }
 
   setConfig(c: Partial<DetectorConfig>): void {
     this.cfg = { ...this.cfg, ...c };
+  }
+
+  private emitCapture(p: { onset: number; floor: number }, emit: (e: DetectorEvent) => void): void {
+    const snippet = new Float32Array(SNIPPET_LEN);
+    const start = p.onset - SNIPPET_PRE;
+    let eH = 0;
+    let eB = 0;
+    let peak = 0;
+    for (let k = 0; k < SNIPPET_LEN; k++) {
+      const idx = (start + k) & (RING - 1);
+      const v = this.ringH[idx];
+      snippet[k] = v;
+      if (k >= SNIPPET_PRE && k < SNIPPET_PRE + ATTACK_LEN) {
+        const w = this.ringB[idx];
+        eH += v * v;
+        eB += w * w;
+        if (Math.abs(v) > peak) peak = Math.abs(v);
+      }
+    }
+    emit({ type: 'transient', frame: p.onset, peak, floor: p.floor, tonalRatio: eB / Math.max(eH, 1e-20), snippet });
   }
 
   processBlock(input: Float32Array, startFrame: number, emit: (e: DetectorEvent) => void): void {
@@ -148,6 +186,9 @@ export class ShotDetector {
       const h = this.hp.process(input[i]);
       const b = this.bp.process(h);
       const a = Math.abs(h);
+      const ri = frame & (RING - 1);
+      this.ringH[ri] = h;
+      this.ringB[ri] = b;
       if (a > this.recentPeak) this.recentPeak = a;
 
       // Beep detector: sustained, narrow-band energy at the beep frequency.
@@ -178,45 +219,41 @@ export class ShotDetector {
       }
       if (!this.toneRun) this.bandFloor += (ab - this.bandFloor) * (warming ? this.kWarm : this.kSlow);
 
-      // Transient detector: sample-accurate onset of a sharp level jump.
-      // While a tone is sounding, listen through a notch (h − b) so a shot
-      // fired during the beep is still caught.
-      const d = this.toneRun ? Math.abs(h - b) : a;
-      if (this.capturing) {
-        this.snippet[this.idx++] = h;
-        if (a > this.peak) this.peak = a;
-        this.eH += h * h;
-        this.eB += b * b;
-        if (this.idx >= SNIPPET_LEN) {
-          this.capturing = false;
-          const tonalRatio = this.eB / Math.max(this.eH, 1e-20);
-          // The beep is not an echo source: release the lock-out at once.
-          if (tonalRatio > TONAL_CAPTURE_SHARE) this.refractoryUntil = frame;
-          emit({ type: 'transient', frame: this.onset, peak: this.peak, floor: this.onsetFloor, tonalRatio, snippet: this.snippet });
-          this.snippet = new Float32Array(SNIPPET_LEN);
+      // 5 ms after an onset: if it was beep-shaped (the beep starting/ending, filter ringing),
+      // cancel its lock-out at once so a real shot right after it is caught on time.
+      for (const p of this.pending) {
+        if (!p.checked && frame >= p.onset + this.earlyFrames) {
+          p.checked = true;
+          const lockedBy = p.onset + Math.round((this.cfg.refractoryMs / 1000) * this.sampleRate);
+          if (this.refractoryUntil === lockedBy && this.tonalShare(p.onset, this.earlyFrames) > TONAL_CAPTURE_SHARE)
+            this.refractoryUntil = frame;
         }
-        continue;
       }
+
+      // Hand finished captures (onset + ~85 ms of audio) to the host.
+      while (this.pending.length > 0 && frame >= this.pending[0].onset - SNIPPET_PRE + SNIPPET_LEN - 1) {
+        this.emitCapture(this.pending.shift()!, emit);
+      }
+
+      // Transient detector. While a tone is sounding, listen through a notch (h − b)
+      // so a shot fired during the beep is still caught.
+      const d = this.toneRun ? Math.abs(h - b) : a;
       if (warming) {
         this.warm++;
         this.floor += (d - this.floor) * this.kWarm;
+        this.recent = this.floor;
         continue;
       }
       const thr = Math.max(this.cfg.ratio * this.floor, this.cfg.absMin);
-      if (d > thr && frame >= this.refractoryUntil) {
-        this.capturing = true;
-        this.onset = frame;
-        this.onsetFloor = this.floor;
+      // Onset = loud AND a sudden jump over the last ~15 ms. A decaying tail never re-triggers,
+      // but a shot right after a cocking click does.
+      if (d > thr && d > RISE * this.recent && frame >= this.refractoryUntil) {
+        this.pending.push({ onset: frame, floor: this.floor, checked: false });
         this.refractoryUntil = frame + Math.round((this.cfg.refractoryMs / 1000) * this.sampleRate);
-        this.snippet[0] = h;
-        this.idx = 1;
-        this.peak = a;
-        this.eH = h * h;
-        this.eB = b * b;
-        continue;
       }
-      // Capped update: a shot or its echoes barely move the floor, real ambient changes still do.
-      this.floor += (Math.min(d, 3 * this.floor + 1e-5) - this.floor) * this.kSlow;
+      // Capped update: loud events barely move the floor, real ambient changes still do.
+      if (d <= thr) this.floor += (Math.min(d, 3 * this.floor + 1e-5) - this.floor) * this.kSlow;
+      this.recent += (d - this.recent) * this.kRecent;
     }
   }
 }
@@ -260,66 +297,6 @@ export function fft(re: Float64Array, im: Float64Array): void {
       }
     }
   }
-}
-
-/** Half-octave band edges from 250 Hz up to 16 kHz (or Nyquist). */
-export function bandEdges(fs: number): number[] {
-  const top = Math.min(16000, fs / 2);
-  const edges: number[] = [];
-  for (let i = 0; ; i++) {
-    const f = 250 * 2 ** (i / 2);
-    if (f > top * 1.0001) break;
-    edges.push(f);
-  }
-  return edges;
-}
-
-/**
- * Spectral fingerprint of a transient: log energy per half-octave band,
- * mean-removed so it describes the *shape* of the sound, not its loudness.
- */
-export function bandFeatures(snippet: Float32Array, fs: number): number[] {
-  const n = snippet.length;
-  const re = new Float64Array(n);
-  const im = new Float64Array(n);
-  for (let i = 0; i < n; i++) re[i] = snippet[i] * (0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (n - 1)));
-  fft(re, im);
-  const edges = bandEdges(fs);
-  const bands = new Array<number>(edges.length - 1).fill(0);
-  for (let k = 1; k < n / 2; k++) {
-    const f = (k * fs) / n;
-    const p = re[k] * re[k] + im[k] * im[k];
-    for (let b = 0; b < bands.length; b++) {
-      if (f >= edges[b] && f < edges[b + 1]) {
-        bands[b] += p;
-        break;
-      }
-    }
-  }
-  const logs = bands.map((p) => Math.log10(p + 1e-12));
-  const mean = logs.reduce((s, v) => s + v, 0) / logs.length;
-  return logs.map((v) => v - mean);
-}
-
-/** Pearson correlation of two fingerprints, in [-1, 1]. */
-export function similarity(a: number[], b: number[]): number {
-  if (a.length !== b.length || a.length === 0) return 0;
-  const ma = a.reduce((s, v) => s + v, 0) / a.length;
-  const mb = b.reduce((s, v) => s + v, 0) / b.length;
-  let num = 0;
-  let da = 0;
-  let db = 0;
-  for (let i = 0; i < a.length; i++) {
-    num += (a[i] - ma) * (b[i] - mb);
-    da += (a[i] - ma) ** 2;
-    db += (b[i] - mb) ** 2;
-  }
-  return da > 0 && db > 0 ? num / Math.sqrt(da * db) : 0;
-}
-
-export function meanVector(vs: number[][]): number[] {
-  if (vs.length === 0) return [];
-  return vs[0].map((_, i) => vs.reduce((s, v) => s + v[i], 0) / vs.length);
 }
 
 export const toDb = (x: number): number => 20 * Math.log10(Math.max(x, 1e-9));

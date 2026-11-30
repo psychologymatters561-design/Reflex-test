@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { audioEngine, micErrorMessage } from '../audio/engine';
 import { findPlayer, listenForCommand, voiceSupported } from '../services/voice';
-import type { CalibrationProfile, Player, Sensitivity, SessionSettings } from '../types';
+import { primeSpeech } from '../services/speech';
+import type { CalibrationProfile, Matching, Player, Sensitivity, SessionSettings } from '../types';
 import { Avatar } from './common';
 
 interface SessionControlProps {
@@ -9,13 +10,18 @@ interface SessionControlProps {
   calibration: CalibrationProfile | null;
   settings: SessionSettings;
   onSettings: (s: SessionSettings) => void;
-  onStart: (mode: 'profiled' | 'quick', player: Player | null, viaVoice: boolean) => void;
+  onStart: (mode: 'profiled' | 'quick', player: Player | null, viaVoice: boolean, auto: boolean) => void;
   onCalibrate: () => void;
   onEditPlayers: () => void;
   onBack: () => void;
 }
 
 const SENSITIVITIES: Sensitivity[] = ['low', 'medium', 'high'];
+const MATCHINGS: Array<[Matching, string]> = [
+  ['off', 'off'],
+  ['normal', 'normal'],
+  ['strict', 'strict']
+];
 
 export function SessionControl(props: SessionControlProps) {
   const { players, calibration, settings, onSettings, onStart } = props;
@@ -40,14 +46,16 @@ export function SessionControl(props: SessionControlProps) {
       }
     );
 
-  const manualStart = async () => {
+  const manualStart = async (auto: boolean) => {
     setMessage('');
-    if (await ensureAudio()) onStart(mode, mode === 'profiled' ? selected : null, false);
+    primeSpeech();
+    if (await ensureAudio()) onStart(mode, mode === 'profiled' ? selected : null, false, auto);
   };
 
   const voiceStart = () => {
     setMessage('');
     setTranscript('');
+    primeSpeech();
     const audioReady = ensureAudio(); // started inside the tap, as browsers require
     setListening(true);
     stopVoice.current = listenForCommand({
@@ -59,14 +67,15 @@ export function SessionControl(props: SessionControlProps) {
       },
       onCommand: (cmd) => {
         setListening(false);
-        if (cmd.type !== 'start') return setMessage('Say “start session”.');
+        if (cmd.type === 'end') return setMessage('Say “start session” or “auto mode”.');
+        if (cmd.type === 'auto') return void audioReady.then((ok) => ok && onStart(mode, mode === 'profiled' ? selected : null, true, true));
         let player = selected;
         if (cmd.playerName && mode === 'profiled') {
           const match = findPlayer(cmd.playerName, players);
           if (!match) return setMessage(`No profile called “${cmd.playerName}”.`);
           player = match;
         }
-        void audioReady.then((ok) => ok && onStart(mode, mode === 'profiled' ? player : null, true));
+        void audioReady.then((ok) => ok && onStart(mode, mode === 'profiled' ? player : null, true, false));
       }
     });
   };
@@ -114,19 +123,25 @@ export function SessionControl(props: SessionControlProps) {
               ))}
             </div>
           </div>
-          <label className={`check ${calibration ? '' : 'disabled'}`}>
-            <input
-              type="checkbox"
-              disabled={!calibration}
-              checked={settings.strictMatch && !!calibration}
-              onChange={(e) => onSettings({ ...settings, strictMatch: e.target.checked })}
-            />
-            Strict match: ignore sounds that don't match the calibrated fingerprint
-          </label>
+          <div className="row wrap">
+            <span className="muted">Match my gun</span>
+            <div className="segmented small">
+              {MATCHINGS.map(([m, label]) => (
+                <button
+                  key={m}
+                  disabled={!calibration && m !== 'off'}
+                  className={(calibration ? settings.matching : 'off') === m ? 'active' : ''}
+                  onClick={() => onSettings({ ...settings, matching: m })}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
           <p className="muted small">
             {calibration
-              ? `Calibrated with ${calibration.shots} shot(s), avg peak ${calibration.meanPeakDbfs.toFixed(0)} dBFS. `
-              : 'Not calibrated: using default trigger levels. '}
+              ? `Learned ${calibration.model.shots.length} shots and ${calibration.model.others.length} other sounds (recognition: ${calibration.model.quality}). Cocking, handling and music are ignored. `
+              : 'Not calibrated: every sharp sound counts as a shot, including cocking. Calibrate so only your gunshot counts. '}
             <button className="link" onClick={props.onCalibrate}>
               {calibration ? 'Recalibrate' : 'Calibrate now'}
             </button>
@@ -136,7 +151,7 @@ export function SessionControl(props: SessionControlProps) {
         <section className="voice-section">
           <h3>Voice Command</h3>
           <p className="voice-instruction">
-            Say: <b>“start session”</b>
+            Say <b>“start session”</b> for single reps, <b>“auto mode”</b> for hands-free back-to-back reps
             {mode === 'profiled' && players.length > 1 && (
               <>
                 {' '}
@@ -157,8 +172,11 @@ export function SessionControl(props: SessionControlProps) {
 
         {message && <p className="error">{message}</p>}
 
-        <button className="btn start" onClick={manualStart}>
+        <button className="btn start" onClick={() => manualStart(false)}>
           ▶ START SESSION
+        </button>
+        <button className="btn auto-start" onClick={() => manualStart(true)} data-testid="start-auto">
+          🔁 AUTO MODE <small>back-to-back, hands-free, until you stop</small>
         </button>
         <div className="actions">
           <button className="btn ghost" onClick={props.onBack}>

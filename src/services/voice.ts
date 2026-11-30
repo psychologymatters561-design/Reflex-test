@@ -1,6 +1,6 @@
 import type { Player } from '../types';
 
-export type VoiceCommand = { type: 'start'; playerName?: string } | { type: 'end' };
+export type VoiceCommand = { type: 'start'; playerName?: string } | { type: 'auto' } | { type: 'end' };
 
 const norm = (s: string): string =>
   s
@@ -10,13 +10,15 @@ const norm = (s: string): string =>
     .trim();
 
 /**
- * "start session" / "start the session for Alex" → start
- * "end session" / "stop the session"             → end
+ * "stop" / "end session" / "finish"             → end
+ * "auto mode" / "start auto" / "automatic"      → auto (hands-free, back-to-back reps)
+ * "start session" / "start session for Alex"    → start
  * ("section" is accepted because recognisers often mishear "session".)
  */
 export function parseCommand(transcript: string): VoiceCommand | null {
   const t = norm(transcript);
-  if (/\b(end|stop|finish)( the)? (session|section)\b/.test(t)) return { type: 'end' };
+  if (/\b(stop|end|finish)\b/.test(t)) return { type: 'end' };
+  if (/\b(auto|automatic|autopilot)\b/.test(t)) return { type: 'auto' };
   const m = t.match(/\bstart( the)? (session|section)\b(?: for ([\p{L}\p{N}' ]+))?/u);
   if (!m) return null;
   const playerName = m[3]?.trim();
@@ -64,6 +66,8 @@ export interface ListenOptions {
   onEnd?: () => void;
   /** Keep listening (restarting after silence) until stopped or a command is heard. */
   keepAlive?: boolean;
+  /** Act on partial results too (faster; used for "stop" in auto mode). */
+  actOnInterim?: boolean;
 }
 
 /** Listens until a command is heard. Returns a stop function. */
@@ -85,7 +89,7 @@ export function listenForCommand(opts: ListenOptions): () => void {
       for (let i = e.resultIndex; i < e.results.length; i++) {
         const text = e.results[i][0].transcript;
         opts.onTranscript(text);
-        if (!e.results[i].isFinal) continue;
+        if (!e.results[i].isFinal && !opts.actOnInterim) continue;
         const cmd = parseCommand(text);
         if (cmd && !stopped) {
           stopped = true;
